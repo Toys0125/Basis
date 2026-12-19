@@ -47,6 +47,8 @@ namespace Basis.Scripts.Device_Management.Devices.Simulation
         /// </summary>
         public override void LateDoPollData()
         {
+            PoseLost = FollowMovement == null;
+            if (PoseLost) return;
             if (AddSomeRandomizedInput)
             {
                 Vector3 randomOffset = new Vector3(

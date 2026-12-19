@@ -88,7 +88,11 @@ namespace Basis.Scripts.Avatar
         public const float ElbowMidlineSigmaGuard = 3.0f;
         // Leg lateral priors scale with measured stance the way arm priors scale with reach.
         public const float DefaultStanceRatio = 0.10f;
-        // Trackers at/under this height ratio are treated as feet/toes when measuring stance.
+        // T-pose heuristics in eye-height units, independent of the tolerance slider. Allow
+        // twice the neutral half-stance for measurement and some extra room for leg mounts.
+        public const float MaxStanceRatio = 2f * DefaultStanceRatio;
+        public const float MaxLegLateralRatio = MaxStanceRatio + 0.05f;
+        // Consider trackers within this distance of the floor for stance measurement.
         public const float FootHeightCeiling = 0.18f;
         public const float StanceLateralFloor = 0.03f;
         public const float FootHeightMin = 0.0f;
@@ -104,15 +108,18 @@ namespace Basis.Scripts.Avatar
         public const float FootBandFloor = 0.035f;
         public const float MaxHorizontalReachRatio = 0.8f;
 
-        public static bool IsOutOfReach(in BasisConstellationSample s) => s.LateralRatio * s.LateralRatio + s.DepthRatio * s.DepthRatio > MaxHorizontalReachRatio * MaxHorizontalReachRatio;
+        public static bool IsOutOfReach(in BasisConstellationSample s) => IsOutOfReach(s.LateralRatio, s.DepthRatio);
+
+        public static bool IsOutOfReach(float lateral, float depth) =>
+            lateral * lateral + depth * depth > MaxHorizontalReachRatio * MaxHorizontalReachRatio;
 
         static bool Ignored(in BasisConstellationSample s) => s.NearOrigin || IsOutOfReach(s);
 
         /// <summary>
         /// Classifies the given samples into roles. <paramref name="roleEnabled"/> is consulted
-        /// once to drop disabled roles from the candidate set (a forced override may still bind a
-        /// disabled / off-list role). Returns one role (or -1) per input sample, plus the full
-        /// recentered prior set for diagnostics.
+        /// for toe capacity and scored roles. A valid explicit pin bypasses side, reach, leg
+        /// and score gates. Live callers filter disabled pins before classification. Pins never
+        /// make an otherwise ignored sample eligible to measure priors.
         /// </summary>
         public static BasisConstellationResult Classify(
             BasisConstellationSample[] samples, int count,
@@ -133,14 +140,19 @@ namespace Basis.Scripts.Avatar
             }
 
             float armReach = EstimateArmReach(samples, count, leftHand, rightHand);
-            float stanceReach = EstimateStanceWidth(samples, count);
+            // Enabled toes raise the capacity one at a time. Availability alone is no
+            // evidence that the wearer actually has toe trackers.
+            int capacity = 2;
+            if (roleEnabled == null || roleEnabled(BasisBoneTrackedRole.LeftToes)) capacity++;
+            if (roleEnabled == null || roleEnabled(BasisBoneTrackedRole.RightToes)) capacity++;
+            float stanceReach = EstimateStanceWidth(samples, count, capacity, out float? footHeight);
             result.ArmReach = armReach;
             result.StanceReach = stanceReach;
 
             // Full recentered prior set (matches the snapshot the live visualizer captures
             // before the enabled-toggle filter).
             BasisConstellationPrior[] priorsFull = BuildPriors(armReach, stanceReach, tolerance);
-            ApplyMeasuredFootHeightPriors(priorsFull, samples, count);
+            if (footHeight.HasValue) ApplyMeasuredFootHeightPriors(priorsFull, footHeight.Value);
             ApplyElbowMidpointPriors(priorsFull, samples, count, leftHand, rightHand);
             result.Priors = priorsFull;
 
@@ -175,7 +187,7 @@ namespace Basis.Scripts.Avatar
                     {
                         if (roleUsed[r]) continue;
                         if (!IsAssignmentAllowed(priors[r].Role, priors, roleUsed, leftoverPass: false)) continue;
-                        if (!SideAllowed(samples[s], priors[r].Role)) continue;
+                        if (!IsPlausibleForRole(samples[s], priors[r].Role)) continue;
                         float score = Score(samples[s], priors[r]);
                         if (score > bestScore)
                         {
@@ -219,6 +231,23 @@ namespace Basis.Scripts.Avatar
             if (side < 0 && sample.LateralRatio > MidlineGuardRatio) return false;
             if (side > 0 && sample.LateralRatio < -MidlineGuardRatio) return false;
             return true;
+        }
+
+        private static bool IsPlausibleForRole(in BasisConstellationSample sample, BasisBoneTrackedRole role)
+        {
+            if (!SideAllowed(sample, role)) return false;
+            switch (role)
+            {
+                case BasisBoneTrackedRole.LeftFoot:
+                case BasisBoneTrackedRole.RightFoot:
+                case BasisBoneTrackedRole.LeftToes:
+                case BasisBoneTrackedRole.RightToes:
+                case BasisBoneTrackedRole.LeftLowerLeg:
+                case BasisBoneTrackedRole.RightLowerLeg:
+                    return Mathf.Abs(sample.LateralRatio) <= MaxLegLateralRatio;
+                default:
+                    return true;
+            }
         }
 
         /// <summary>
@@ -279,56 +308,55 @@ namespace Basis.Scripts.Avatar
             return maxAbs > ArmLateralFloor ? maxAbs : DefaultArmReachRatio;
         }
 
-        /// <summary>
-        /// Largest absolute lateral ratio among foot-height trackers (the stance-defining
-        /// trackers), or the typical-adult fallback. Lets leg priors track the player's stance.
-        /// </summary>
+        // With no rig information, assume feet only.
         public static float EstimateStanceWidth(BasisConstellationSample[] samples, int count)
-        {
-            float maxAbs = 0f;
-            for (int i = 0; i < count; i++)
-            {
-                BasisConstellationSample s = samples[i];
-                if (Ignored(s)) continue;
-                if (s.HeightRatio > FootHeightCeiling) continue;
-                float lAbs = Mathf.Abs(s.LateralRatio);
-                if (lAbs < StanceLateralFloor) continue;
-                if (lAbs > maxAbs) maxAbs = lAbs;
-            }
-            return maxAbs > StanceLateralFloor ? maxAbs : DefaultStanceRatio;
-        }
+            => EstimateStanceWidth(samples, count, 2, out _);
 
-        /// <summary>
-        /// Re-centers the Foot/Toes height priors on the player's measured foot-tracker height
-        /// (ankle-strap / boot mount variance), keeping the toe band a fixed step below the foot
-        /// band. No-op when no foot-height tracker is present.
-        /// </summary>
-        private static void ApplyMeasuredFootHeightPriors(BasisConstellationPrior[] priors, BasisConstellationSample[] samples, int count)
+        // Use the closest mirrored pair for both stance and mount height. This
+        // limits the influence of extra inboard or outboard pucks within capacity.
+        private static float EstimateStanceWidth(BasisConstellationSample[] samples, int count, int capacity, out float? footHeight)
         {
-            // Foot-band samples (>= FootBandFloor) anchor the foot height so a toe in the set
-            // doesn't drag the foot prior down toward the toes and collapse the foot/toe height
-            // discrimination. Fall back to all low samples when no foot-band one is present.
-            float sum = 0f;
-            int n = 0;
-            float sumAll = 0f;
-            int nAll = 0;
+            footHeight = null;
+            int lowCount = 0;
+            System.Span<int> low = stackalloc int[4]; // two feet and at most two toes
             for (int i = 0; i < count; i++)
             {
-                BasisConstellationSample s = samples[i];
-                if (Ignored(s)) continue;
-                if (s.HeightRatio > FootHeightCeiling) continue;
-                if (s.HeightRatio < -FootHeightCeiling) continue; // discard far-sub-floor (bad) reads
-                sumAll += s.HeightRatio;
-                nAll++;
-                if (s.HeightRatio >= FootBandFloor)
+                var s = samples[i];
+                if (Ignored(s) || Mathf.Abs(s.HeightRatio) > FootHeightCeiling) continue;
+                // Count before lateral filtering. Even a low sample inside the cap
+                // makes an over-capacity set ambiguous.
+                if (lowCount == capacity) return DefaultStanceRatio;
+                low[lowCount++] = i;
+            }
+
+            float stance = DefaultStanceRatio;
+            float bestMismatch = float.PositiveInfinity;
+            int bestFootCount = -1;
+            for (int i = 0; i < lowCount; i++)
+            {
+                var left = samples[low[i]];
+                if (left.LateralRatio > -StanceLateralFloor || left.LateralRatio < -MaxStanceRatio) continue;
+                for (int j = 0; j < lowCount; j++)
                 {
-                    sum += s.HeightRatio;
-                    n++;
+                    var right = samples[low[j]];
+                    if (right.LateralRatio < StanceLateralFloor || right.LateralRatio > MaxStanceRatio) continue;
+                    // Prefer foot-band mounts over low toes, then the closest mirror
+                    // across the body's midline in the classifier's ratio frame.
+                    int feet = (left.HeightRatio >= FootBandFloor ? 1 : 0) + (right.HeightRatio >= FootBandFloor ? 1 : 0);
+                    float mismatch = Mathf.Abs(left.LateralRatio + right.LateralRatio) + Mathf.Abs(left.HeightRatio - right.HeightRatio);
+                    if (feet < bestFootCount || (feet == bestFootCount && mismatch >= bestMismatch)) continue;
+                    bestFootCount = feet;
+                    bestMismatch = mismatch;
+                    stance = (right.LateralRatio - left.LateralRatio) * 0.5f;
+                    float height = feet == 1 ? Mathf.Max(left.HeightRatio, right.HeightRatio) : (left.HeightRatio + right.HeightRatio) * 0.5f;
+                    footHeight = Mathf.Clamp(height, FootHeightMin, FootHeightMax);
                 }
             }
-            if (nAll == 0) return;
+            return stance;
+        }
 
-            float footH = Mathf.Clamp(n > 0 ? sum / n : sumAll / nAll, FootHeightMin, FootHeightMax);
+        private static void ApplyMeasuredFootHeightPriors(BasisConstellationPrior[] priors, float footH)
+        {
             float toeH = Mathf.Max(footH - ToeBelowFoot, 0f);
 
             SetPriorHeight(priors, BasisBoneTrackedRole.LeftFoot, footH);
@@ -569,7 +597,7 @@ namespace Basis.Scripts.Avatar
                     {
                         if (roleUsed[r]) continue;
                         if (!IsAssignmentAllowed(priors[r].Role, priors, roleUsed, leftoverPass: true)) continue;
-                        if (!SideAllowed(samples[s], priors[r].Role)) continue;
+                        if (!IsPlausibleForRole(samples[s], priors[r].Role)) continue;
                         float score = Score(samples[s], priors[r]);
                         if (score > bestScore)
                         {

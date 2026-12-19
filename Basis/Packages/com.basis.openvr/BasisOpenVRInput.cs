@@ -47,7 +47,7 @@ namespace Basis.Scripts.Device_Management.Devices.OpenVR
         }
         private bool PollPose()
         {
-            if (!SteamVR.active)
+            if (!SteamVR.active || SteamVR.instance == null || SteamVR.instance.compositor == null)
             {
                 PoseLost = true;
                 return false;
@@ -65,6 +65,8 @@ namespace Basis.Scripts.Device_Management.Devices.OpenVR
                 return false;
             }
             deviceTransform = new SteamVR_Utils.RigidTransform(devicePose.mDeviceToAbsoluteTracking);
+            // Check the raw origin before a play-space lift can turn zero into a nonzero pose.
+            PoseLost |= !BasisCalibrationMath.IsUsableTrackerPosition(deviceTransform.pos);
             ComputeUnscaledDeviceCoord(ref UnscaledDeviceCoord, deviceTransform.pos);
             UnscaledDeviceCoord.rotation = deviceTransform.rot;
             ConvertToScaledDeviceCoord();

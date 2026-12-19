@@ -16,17 +16,20 @@ namespace Basis.Scripts.Avatar
         private const int RenderPriority = 251;
         // Tuning as fractions of world eye height so the aid scales with avatar size.
         private const float CaptureFrac = 0.06f;      // tracker within this of the bone -> locked (min size, green)
-        private const float FalloffFrac = 0.30f;      // beyond this the ball/line hide (no tracker near the bone)
+        private const float FalloffFrac = 0.30f;      // maximum size for a distant predicted assignment
         private const float MinDiameterFrac = 0.04f, MaxDiameterFrac = 0.08f, LineWidthFrac = 0.006f;
         private static readonly Color FarColor = new Color(1f, 0.45f, 0.12f, 1f);
         private static readonly Color LockedColor = new Color(0.15f, 1f, 0.35f, 1f);
         private static bool active, registered;
         private static readonly Dictionary<BasisBoneTrackedRole, int> balls = new Dictionary<BasisBoneTrackedRole, int>();
         private static readonly Dictionary<BasisBoneTrackedRole, int> lines = new Dictionary<BasisBoneTrackedRole, int>();
-        private static readonly List<BasisInput> candidates = new List<BasisInput>(16);
+        private static readonly Dictionary<BasisBoneTrackedRole, BasisInput> assignments = new();
+        private static float nextPrediction;
+        private const float PredictionInterval = 1f / 15f;
         public static void Begin()
         {
             active = true;
+            nextPrediction = 0f;
             if (!registered)
             {
                 BasisLocalPlayer.AfterSimulateOnRender.AddAction(RenderPriority, OnRender);
@@ -74,7 +77,14 @@ namespace Basis.Scripts.Avatar
             }
             Matrix4x4 playerToWorld = BasisLocalPlayer.localToWorldMatrix;
 
-            CollectCandidates();
+            // Refresh the discrete assignment at 15 Hz. Draw its live endpoints every
+            // render, without interpolating between different trackers or roles.
+            if (Time.unscaledTime >= nextPrediction)
+            {
+                var manager = BasisDeviceManagement.Instance;
+                PredictAssignments(manager != null ? manager.AllInputDevices : null, BasisHeightDriver.PlayerEyeHeight, assignments);
+                nextPrediction = Time.unscaledTime + PredictionInterval;
+            }
 
             int count = boneDriver.ControlsLength;
             for (int i = 0; i < count; i++)
@@ -90,7 +100,10 @@ namespace Basis.Scripts.Avatar
                 }
 
                 var control = boneDriver.Controls[i];
-                if (control == null)
+                // No assignment means no marker or link, even if a different puck
+                // is close to this bone. Drop a lost pose immediately between predictions.
+                if (control == null || !assignments.TryGetValue(role, out BasisInput tracker)
+                    || tracker == null || !tracker.HasUsableCalibrationPose)
                 {
                     HideRole(role);
                     continue;
@@ -102,14 +115,8 @@ namespace Basis.Scripts.Avatar
                     ? playerToWorld.MultiplyPoint3x4(referenceLocal)
                     : control.OutgoingWorldData.position;
 
-                // A guide only appears once SOME candidate tracker is near this bone, so bones the
-                // player has no tracker for stay out of the view instead of hanging far/red.
-                if (!TryNearestCandidate(bonePos, out Vector3 trackerPos, out Quaternion trackerRot, out float dist) || dist > falloff)
-                {
-                    HideRole(role);
-                    continue;
-                }
-
+                tracker.transform.GetPositionAndRotation(out Vector3 trackerPos, out Quaternion trackerRot);
+                float dist = Vector3.Distance(trackerPos, bonePos);
                 float weight = BasisCalibrationLockInCore.ProximityWeight(dist, capture, falloff);
 
                 // Feet fold rotation into the color: positionally close but mis-aimed should not green.
@@ -130,57 +137,19 @@ namespace Basis.Scripts.Avatar
                 EnsureLine(role, trackerPos, bonePos, lineWidth, color);
             }
         }
-        private static void CollectCandidates()
+
+        /// <summary>Read the current poses without polling, resetting roles or applying the prediction.</summary>
+        public static void PredictAssignments(IList<BasisInput> devices, float eyeHeight, Dictionary<BasisBoneTrackedRole, BasisInput> output)
         {
-            candidates.Clear();
-            BasisDeviceManagement manager = BasisDeviceManagement.Instance;
-            if (manager == null)
+            output.Clear();
+            var prediction = BasisAvatarIKStageCalibration.PredictTrackers(devices, eyeHeight, poll: false);
+            if (prediction == null) return;
+            for (int i = 0; i < prediction.Samples.Count; i++)
             {
-                return;
-            }
-            BasisObservableList<BasisInput> devices = manager.AllInputDevices;
-            int count = devices.Count;
-            for (int i = 0; i < count; i++)
-            {
-                BasisInput input = devices[i];
-                if (input == null)
-                {
-                    continue;
-                }
-                // A candidate puck is either unassigned (no role captured yet) or already on a full-body
-                // role. Hands / HMD / neck keep their roles and are excluded.
-                if (input.TryGetRole(out BasisBoneTrackedRole role) && !BasisBoneTrackedRoleCommonCheck.CheckItsFBTracker(role))
-                {
-                    continue;
-                }
-                candidates.Add(input);
+                if (prediction.Result.TryGetRole(i, out var role)) output[role] = prediction.Samples[i].Input;
             }
         }
-        private static bool TryNearestCandidate(Vector3 target, out Vector3 pos, out Quaternion rot, out float dist)
-        {
-            pos = Vector3.zero;
-            rot = Quaternion.identity;
-            dist = float.MaxValue;
-            bool found = false;
-            for (int i = 0; i < candidates.Count; i++)
-            {
-                BasisInput input = candidates[i];
-                Transform t = input != null ? input.transform : null;
-                if (t == null)
-                {
-                    continue;
-                }
-                float d = Vector3.Distance(t.position, target);
-                if (d < dist)
-                {
-                    dist = d;
-                    pos = t.position;
-                    rot = t.rotation;
-                    found = true;
-                }
-            }
-            return found;
-        }
+
         // Create-or-update, robust to the debug gizmo pool being wiped (ShowGizmos toggled off).
         private static void EnsureBall(BasisBoneTrackedRole role, Vector3 pos, float diameter, Color color)
         {
@@ -223,6 +192,8 @@ namespace Basis.Scripts.Avatar
         }
         private static void DestroyAll()
         {
+            assignments.Clear();
+            nextPrediction = 0f;
             if (balls.Count > 0)
             {
                 foreach (KeyValuePair<BasisBoneTrackedRole, int> kvp in balls)

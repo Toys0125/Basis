@@ -1,0 +1,213 @@
+using System.Collections.Generic;
+using System.Reflection;
+using Basis.BasisUI;
+using Basis.Scripts.Avatar;
+using Basis.Scripts.Device_Management.Devices;
+using NUnit.Framework;
+using UnityEngine;
+using Role = Basis.Scripts.TransformBinders.BoneControl.BasisBoneTrackedRole;
+using Classifier = Basis.Scripts.Avatar.BasisConstellationClassifier;
+
+namespace Basis.Tests.Calibration
+{
+    public sealed class BasisTrackerCalibrationTests
+    {
+        static BasisConstellationSample Sample(float lateral, float height = 0.05f, float depth = 0f) =>
+            new BasisConstellationSample
+            {
+                HeightRatio = height, LateralRatio = lateral, DepthRatio = depth, DepthLocal = depth * 1.7f, ForcedRole = -1,
+            };
+
+        static BasisConstellationResult Classify(BasisConstellationSample[] samples, System.Func<Role, bool> enabled = null) =>
+            Classifier.Classify(samples, samples.Length, BasisConstellationHand.None, BasisConstellationHand.None, 1f, enabled);
+
+        [Test]
+        public void Stance_RequiresBothSidesAndResistsOutboardStrays()
+        {
+            var left = Sample(-0.13f);
+            var right = Sample(0.13f);
+            var inside = Sample(0.19f);
+            var outside = Sample(0.55f);
+            Assert.AreEqual(Classifier.DefaultStanceRatio, Classify(new[] { inside }).StanceReach);
+            Assert.AreEqual(Classifier.DefaultStanceRatio, Classify(new[] { left, outside }).StanceReach);
+            Assert.AreEqual(0.13f, Classify(new[] { left, right, inside }).StanceReach, 1e-5f);
+            var inboard = Classify(new[] { Sample(-0.04f, 0.16f), right, left });
+            Assert.AreEqual(0.13f, inboard.StanceReach, 1e-5f);
+            Assert.AreEqual(0.05f, inboard.Priors[Classifier.FindPriorIndex(inboard.Priors, Role.LeftFoot)].ExpectedHeightRatio, 1e-5f);
+            var result = Classify(new[] { inside, outside, right, left });
+            Assert.AreEqual(0.13f, result.StanceReach, 1e-5f);
+            Assert.IsFalse(result.TryGetRole(1, out _));
+            Assert.AreEqual(Classifier.DefaultStanceRatio, Classify(new[] { left, right, inside, outside, Sample(-0.17f) }).StanceReach);
+        }
+
+        [TestCase(false, false, 2)]
+        [TestCase(true, false, 3)]
+        [TestCase(false, true, 3)]
+        [TestCase(true, true, 4)]
+        public void Stance_CountsEachEnabledToeAndAlwaysAllowsTwoFeet(bool leftToe, bool rightToe, int capacity)
+        {
+            bool Enabled(Role role) => (role == Role.LeftToes && leftToe) || (role == Role.RightToes && rightToe);
+            var samples = new List<BasisConstellationSample> { Sample(-0.14f, 0.08f), Sample(0.14f, 0.08f) };
+            if (leftToe) samples.Add(Sample(-0.15f, 0.02f, 0.12f));
+            if (rightToe) samples.Add(Sample(0.15f, 0.02f, 0.12f));
+            Assert.AreEqual(capacity, samples.Count);
+            Assert.AreEqual(0.14f, Classify(samples.ToArray(), Enabled).StanceReach, 1e-5f);
+            samples.Add(Sample(0.17f, 0.16f));
+            var crowded = Classify(samples.ToArray(), Enabled);
+            Assert.AreEqual(Classifier.DefaultStanceRatio, crowded.StanceReach);
+            Assert.AreEqual(0.05f, crowded.Priors[Classifier.FindPriorIndex(crowded.Priors, Role.LeftFoot)].ExpectedHeightRatio);
+        }
+
+        [Test]
+        public void FeetAndToes_RetainTheirAssignments()
+        {
+            var result = Classify(new[] { Sample(-0.14f, 0.08f), Sample(0.14f, 0.08f),
+                Sample(-0.14f, 0.02f, 0.12f), Sample(0.14f, 0.02f, 0.12f) });
+            CollectionAssert.AreEqual(new[] { (int)Role.LeftFoot, (int)Role.RightFoot, (int)Role.LeftToes, (int)Role.RightToes }, result.AssignedRole);
+            Assert.AreEqual(0.14f, result.StanceReach, 1e-5f);
+        }
+
+        [Test]
+        public void Stance_IgnoresOriginAndCombinedReachButKeepsTheInsideBoundary()
+        {
+            var origin = Sample(-0.16f);
+            origin.NearOrigin = true;
+            var beyond = Sample(0.14f, depth: 0.79f);
+            var inside = Sample(0.14f, depth: 0.78f);
+            Assert.IsTrue(Classifier.IsOutOfReach(beyond));
+            Assert.IsFalse(Classifier.IsOutOfReach(inside));
+            var result = Classify(new[] { origin, beyond, Sample(-0.14f), inside }, r => r == Role.LeftFoot || r == Role.RightFoot);
+            Assert.AreEqual(0.14f, result.StanceReach, 1e-5f);
+            CollectionAssert.AreEqual(new[] { -1, -1, (int)Role.LeftFoot, (int)Role.RightFoot }, result.AssignedRole);
+        }
+
+        [TestCase(Role.RightFoot, 0.05f, 0.26f, false)]
+        [TestCase(Role.RightToes, 0.02f, 0.26f, false)]
+        [TestCase(Role.RightLowerLeg, 0.27f, 0.26f, false)]
+        [TestCase(Role.RightFoot, 0.05f, 0.34f, true)]
+        [TestCase(Role.RightLowerLeg, 0.27f, 0.34f, true)]
+        public void ScoredLegPasses_RejectAnOtherwiseAcceptableFit(Role role, float height, float lateral, bool leftoverOnly)
+        {
+            var candidate = Sample(lateral, height);
+            var result = Classify(new[] { candidate }, r => r == role);
+            float score = Classifier.Score(candidate, result.Priors[Classifier.FindPriorIndex(result.Priors, role)]);
+            Assert.IsTrue(Classifier.SideAllowed(candidate, role));
+            Assert.Greater(score, Classifier.AcceptThreshold * Classifier.LeftoverThresholdScale);
+            Assert.AreEqual(leftoverOnly, score <= Classifier.AcceptThreshold);
+            Assert.IsFalse(result.TryGetRole(0, out _));
+        }
+
+        [Test]
+        public void ExplicitPin_BypassesPlausibilityButCannotReviveAnInvalidSample()
+        {
+            var forced = Sample(0.55f, depth: 0.7f);
+            forced.ForcedRole = (int)Role.LeftFoot;
+            var origin = forced;
+            origin.NearOrigin = true;
+            var result = Classify(new[] { origin, forced });
+            Assert.IsFalse(result.TryGetRole(0, out _));
+            Assert.AreEqual((int)Role.LeftFoot, result.AssignedRole[1]);
+            Assert.AreEqual(BasisConstellationAssignKind.Forced, result.AssignedKind[1]);
+            Assert.AreEqual(Classifier.DefaultStanceRatio, result.StanceReach);
+        }
+
+        class TestInput : BasisInput
+        {
+            public override void LateDoPollData() => Assert.Fail("the guide must use the render poll");
+            public override void ShowTrackedVisual() { }
+            public override void PlayHaptic(float duration, float amplitude, float frequency) { }
+            public override void PlaySoundEffect(string soundEffectName, float volume) { }
+        }
+
+        [Test]
+        public void Guide_UsesClassifierInHeadFrameWithoutPollingOrChangingRoles()
+        {
+            var devices = new List<BasisInput>();
+            var links = new Dictionary<Role, BasisInput>();
+            var facing = Quaternion.Euler(0f, 90f, 0f);
+            var origin = new Vector3(1f, 0.7f, -1f);
+            const float eye = 1.7f;
+            var master = BasisSettingsDefaults.EnableFBT;
+            var leftFoot = BasisSettingsDefaults.FBIKLeftFootUseCalibration;
+            var rightFoot = BasisSettingsDefaults.FBIKRightFootUseCalibration;
+            var leftToes = BasisSettingsDefaults.FBIKLeftToeUseCalibration;
+            var tolerance = BasisSettingsDefaults.CalibrationTolerance;
+            bool previous = master.RawValue, previousLeft = leftFoot.RawValue;
+            bool previousRight = rightFoot.RawValue, previousToes = leftToes.RawValue;
+            float previousTolerance = tolerance.RawValue;
+            BasisInput Input(Vector3 position, Role? role = null)
+            {
+                var go = new GameObject("calibration test");
+                go.SetActive(false); // no runtime tracking lifecycle in edit mode
+                var input = go.AddComponent<TestInput>();
+                devices.Add(input);
+                input.UnscaledDeviceCoord.position = position;
+                input.UnscaledDeviceCoord.rotation = facing;
+                if (role.HasValue)
+                {
+                    typeof(BasisInput).GetField("trackedRole", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(input, role.Value);
+                    input.hasRoleAssigned = true;
+                }
+                return input;
+            }
+
+            try
+            {
+                master.RawValue = leftFoot.RawValue = rightFoot.RawValue = leftToes.RawValue = true;
+                tolerance.RawValue = 1f;
+                var head = Input(origin + Vector3.up * eye, Role.CenterEye);
+                // The higher left tracker is forward, so the final toe swap reverses
+                // the greedy choice. The world transforms themselves are all at zero.
+                var samples = new[] { Sample(-0.12f, depth: 0.12f), Sample(0.12f), Sample(0.52f), Sample(-0.12f, 0.02f) };
+                var left = Input(origin + facing * new Vector3(-0.12f, 0.05f, 0.12f) * eye, Role.RightFoot);
+                left.HasControl = true; // a destructive collection would try to release this binding
+                var right = Input(origin + facing * new Vector3(0.12f, 0.05f, 0f) * eye);
+                Input(origin + facing * new Vector3(0.52f, 0.05f, 0f) * eye);
+                Input(origin + facing * new Vector3(-0.12f, 0.02f, 0f) * eye);
+                var stale = Input(origin + Vector3.up * (eye * 0.55f), Role.Hips);
+                stale.PoseLost = true;
+                var missing = Input(Vector3.right * 0.001f);
+                Assert.IsFalse(missing.HasUsableCalibrationPose);
+                Assert.IsFalse(stale.HasUsableCalibrationPose);
+
+                var expected = Classify(samples, BasisSettingsDefaults.IsRoleEnabledForCalibration);
+                BasisCalibrationLockInVisualizer.PredictAssignments(devices, eye, links);
+                Assert.AreEqual(3, expected.AssignedCount);
+                Assert.AreEqual(BasisConstellationAssignKind.ToeSwap, expected.AssignedKind[0]);
+                Assert.AreEqual(expected.AssignedCount, links.Count);
+                for (int i = 0; i < samples.Length; i++)
+                {
+                    if (expected.TryGetRole(i, out var role)) Assert.AreSame(devices[i + 1], links[role]);
+                }
+                Assert.IsTrue(left.TryGetRole(out var oldRole) && oldRole == Role.RightFoot);
+                Assert.IsFalse(right.TryGetRole(out _));
+                Assert.IsTrue(stale.TryGetRole(out oldRole) && oldRole == Role.Hips);
+
+                leftToes.RawValue = false;
+                BasisCalibrationLockInVisualizer.PredictAssignments(devices, eye, links);
+                Assert.IsFalse(links.ContainsKey(Role.LeftToes));
+                Assert.AreSame(left, links[Role.LeftFoot]);
+
+                right.PoseLost = true;
+                BasisCalibrationLockInVisualizer.PredictAssignments(devices, eye, links);
+                Assert.IsFalse(links.ContainsKey(Role.RightFoot));
+                master.RawValue = false;
+                BasisCalibrationLockInVisualizer.PredictAssignments(devices, eye, links);
+                Assert.IsEmpty(links);
+                master.RawValue = true;
+                head.PoseLost = true;
+                BasisCalibrationLockInVisualizer.PredictAssignments(devices, eye, links);
+                Assert.IsEmpty(links);
+            }
+            finally
+            {
+                master.RawValue = previous;
+                leftFoot.RawValue = previousLeft;
+                rightFoot.RawValue = previousRight;
+                leftToes.RawValue = previousToes;
+                tolerance.RawValue = previousTolerance;
+                foreach (BasisInput device in devices) Object.DestroyImmediate(device.gameObject);
+            }
+        }
+    }
+}

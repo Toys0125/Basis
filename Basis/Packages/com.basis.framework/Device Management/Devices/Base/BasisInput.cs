@@ -51,8 +51,25 @@ namespace Basis.Scripts.Device_Management.Devices
         [SerializeField]
         public bool IsLinked;
 
+        /// <summary>
+        /// The backend could not supply a usable pose on its latest poll. Coordinates may
+        /// still contain the last good pose. Sources without a tracking-state signal leave
+        /// this false, so calibration must also validate the coordinates themselves.
+        /// </summary>
         [System.NonSerialized]
         public bool PoseLost;
+
+        public bool HasUsableCalibrationPose
+        {
+            get
+            {
+                Vector3 position = UnscaledDeviceCoord.position;
+                Quaternion rotation = UnscaledDeviceCoord.rotation;
+                float lengthSq = Quaternion.Dot(rotation, rotation);
+                return !IgnoresPose && !PoseLost && BasisCalibrationMath.IsUsableTrackerPosition(position)
+                    && lengthSq > 0.5f && lengthSq < 2f;
+            }
+        }
 
         /// <summary>
         /// True when this device's pose comes from camera/optical tracking (e.g. the MediaPipe

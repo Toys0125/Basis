@@ -1,3 +1,6 @@
+using Basis.Scripts.Avatar;
+using Basis.Scripts.TransformBinders.BoneControl;
+using System.Collections.Generic;
 using UnityEngine;
 public static class BasisCalibrationMath
 {
@@ -97,37 +100,73 @@ public static class BasisCalibrationMath
     {
         return recapture || !hasGenuine;
     }
+    // Reject missing polls in the first centimetre around the tracking origin, as
+    // well as non-finite positions. Hardware also checks before injecting a lift.
+    public static bool IsUsableTrackerPosition(Vector3 position)
+    {
+        float distanceSq = position.sqrMagnitude;
+        return distanceSq >= 1e-4f && float.IsFinite(distanceSq);
+    }
+
+    // Retain the existing mount approximation and maximum height spread. Neither is
+    // evidence of a foot pair: require independent left/right identification first.
     public const float FootMountAllowanceMeters = 0.07f;
     public const float FootBandMeters = 0.22f;
-    public const int MinFootBandTrackers = 2;
-    public static bool TryEstimateFloorFromTrackers(System.Collections.Generic.IReadOnlyList<float> trackerHeights, float hmdHeight, out float floorHeight)
+
+    public readonly struct FloorTracker
+    {
+        public readonly BasisBoneTrackedRole Role;
+        public readonly Vector3 Position;
+        public readonly bool PoseValid;
+
+        public FloorTracker(BasisBoneTrackedRole role, Vector3 position, bool poseValid)
+        {
+            Role = role;
+            Position = position;
+            PoseValid = poseValid && IsUsableTrackerPosition(position);
+        }
+    }
+
+    public static bool TryEstimateFloorFromTrackers(IReadOnlyList<FloorTracker> trackers, Vector3 head, out float floorHeight)
     {
         floorHeight = 0f;
-        if (trackerHeights == null || trackerHeights.Count < MinFootBandTrackers)
+        if (trackers == null || !float.IsFinite(head.sqrMagnitude)) return false;
+        Vector3? left = null, right = null;
+        for (int i = 0; i < trackers.Count; i++)
         {
-            return false;
+            var tracker = trackers[i];
+            if (!tracker.PoseValid) continue;
+            if (tracker.Role == BasisBoneTrackedRole.LeftFoot)
+            {
+                if (left.HasValue) return false;
+                left = tracker.Position;
+            }
+            if (tracker.Role == BasisBoneTrackedRole.RightFoot)
+            {
+                if (right.HasValue) return false;
+                right = tracker.Position;
+            }
         }
+        if (!left.HasValue || !right.HasValue) return false;
+        Vector3 a = left.Value, b = right.Value;
+        if (Mathf.Abs(a.y - b.y) > FootBandMeters) return false;
 
-        float lowest = float.MaxValue;
-        for (int i = 0; i < trackerHeights.Count; i++)
-        {
-            if (trackerHeights[i] < lowest) lowest = trackerHeights[i];
-        }
+        float floor = Mathf.Min(a.y, b.y) - FootMountAllowanceMeters;
+        float eye = head.y - floor;
+        if (!(eye >= BasisHeightDriver.MinPlausibleBodyMeasure && eye <= BasisHeightDriver.MaxPlausibleBodyMeasure)) return false;
 
-        int inFootBand = 0;
-        for (int i = 0; i < trackerHeights.Count; i++)
-        {
-            if (trackerHeights[i] <= lowest + FootBandMeters) inFootBand++;
-        }
-        if (inFootBand < MinFootBandTrackers)
-        {
-            return false;
-        }
+        // Use horizontal distances only, so a common play-space lift cancels and
+        // looking sideways after calibration cannot invalidate a real pair.
+        if (BasisConstellationClassifier.IsOutOfReach((a.x - head.x) / eye, (a.z - head.z) / eye)
+            || BasisConstellationClassifier.IsOutOfReach((b.x - head.x) / eye, (b.z - head.z) / eye)) return false;
+        float separation = new Vector2(a.x - b.x, a.z - b.z).magnitude / eye;
+        if (separation < 2f * BasisConstellationClassifier.StanceLateralFloor
+            || separation > 2f * BasisConstellationClassifier.MaxLegLateralRatio) return false;
 
-        floorHeight = lowest - FootMountAllowanceMeters;
-        float impliedEye = hmdHeight - floorHeight;
-        return impliedEye >= BasisHeightDriver.MinPlausibleBodyMeasure && impliedEye <= BasisHeightDriver.MaxPlausibleBodyMeasure;
+        floorHeight = floor;
+        return true;
     }
+
     public const float EyeOverSpanPersistBand = 1.15f;
     public const float MaxPlausibleStandingEyeMeters = 1.90f;
     public static bool EyeHeightLooksLiftPoisoned(float playerEye) => playerEye > MaxPlausibleStandingEyeMeters;

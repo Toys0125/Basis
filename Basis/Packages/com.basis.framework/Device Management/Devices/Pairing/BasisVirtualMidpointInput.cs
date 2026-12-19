@@ -136,6 +136,7 @@ namespace Basis.Scripts.Device_Management.Devices.Pairing
 
         public override void LateDoPollData()
         {
+            PoseLost = true;
             bool hasA = PartnerA != null;
             bool hasB = PartnerB != null;
             if ((!hasA && !hasB) || ((!hasA || !hasB) && !_fusion.HasLastPositions))
@@ -148,10 +149,13 @@ namespace Basis.Scripts.Device_Management.Devices.Pairing
             Quaternion aRot = hasA ? PartnerA.UnscaledDeviceCoord.rotation : default;
             Quaternion bRot = hasB ? PartnerB.UnscaledDeviceCoord.rotation : default;
 
-            BasisMidpointFusionCore.Step(ref _fusion, a, b, aRot, bRot, !hasA || PartnerA.PoseLost, !hasB || PartnerB.PoseLost,
+            BasisMidpointFusionCore.Step(ref _fusion, a, b, aRot, bRot, !hasA || !PartnerA.HasUsableCalibrationPose, !hasB || !PartnerB.HasUsableCalibrationPose,
                 BasisMidpointFusionTunables.FromSettings(), Time.deltaTime,
                 out Vector3 mid, out Quaternion midRot, out float wA, out float wB, out float blendT);
 
+            // A primed pair can predict from one live partner. A held pose with
+            // neither partner usable (or a pair still awaiting its baseline) cannot bind.
+            PoseLost = !_fusion.HasLastPositions || (!_fusion.WasUsableA && !_fusion.WasUsableB);
             UnscaledDeviceCoord.position = mid;
             UnscaledDeviceCoord.rotation = midRot;
             ConvertToScaledDeviceCoord();
