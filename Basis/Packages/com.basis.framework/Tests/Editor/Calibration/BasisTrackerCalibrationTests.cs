@@ -84,6 +84,61 @@ namespace Basis.Tests.Calibration
         }
 
         [Test]
+        public void ReservedPrediction_ReusesBuffersAcrossPoseLossAndRecovery()
+        {
+            const int connected = 40;
+            var prediction = new TrackerCalibration.TrackerPrediction();
+            prediction.EnsureCapacity(connected);
+            var samples = prediction.Samples;
+            var result = prediction.Result;
+            var roles = result.AssignedRole;
+            var scores = result.AssignedScore;
+            var kinds = result.AssignedKind;
+            var priors = result.Priors;
+            for (int i = 0; i < connected; i++) samples[i] = Sample(1f); // out of reach
+            samples[0] = Sample(-0.14f);
+            samples[connected - 1] = Sample(0.14f);
+
+            void Predict(int usable) => Classifier.ClassifyInto(samples, usable, default, default, 1f, null, result);
+            Predict(connected);
+            Assert.IsTrue(result.TryGetRole(connected - 1, out var foot) && foot == Role.RightFoot);
+            Predict(1);
+            Assert.IsFalse(result.TryGetRole(connected - 1, out _));
+            Predict(0);
+            Assert.AreEqual(0, result.AssignedCount);
+            long before = System.GC.GetAllocatedBytesForCurrentThread();
+            for (int frame = 0; frame < 32; frame++)
+            {
+                Predict(1);
+                Predict(connected);
+            }
+            long allocated = System.GC.GetAllocatedBytesForCurrentThread() - before;
+            Assert.AreEqual(0L, allocated);
+            Assert.AreSame(roles, result.AssignedRole);
+            Assert.AreSame(scores, result.AssignedScore);
+            Assert.AreSame(kinds, result.AssignedKind);
+            Assert.AreSame(priors, result.Priors);
+            Assert.AreEqual(2, result.AssignedCount);
+            Assert.IsTrue(result.TryGetRole(connected - 1, out foot) && foot == Role.RightFoot);
+
+            var owned = Classifier.Classify(samples, 1, default, default, 1f, null);
+            Assert.AreEqual(1, owned.AssignedRole.Length);
+            Assert.AreEqual(1, owned.AssignedScore.Length);
+            Assert.AreEqual(1, owned.AssignedKind.Length);
+        }
+
+        [Test]
+        public void DuplicatePin_CannotFallThroughToHipsOrScoredPasses()
+        {
+            var first = Sample(-0.14f);
+            var hips = Sample(0f, 0.55f);
+            var right = Sample(0.14f);
+            first.ForcedRole = hips.ForcedRole = right.ForcedRole = (int)Role.LeftFoot;
+            var result = Classify(new[] { first, hips, right });
+            CollectionAssert.AreEqual(new[] { (int)Role.LeftFoot, -1, -1 }, result.AssignedRole);
+        }
+
+        [Test]
         public void FeetAndToes_RetainTheirAssignments()
         {
             var result = Classify(new[] { Sample(-0.14f, 0.08f), Sample(0.14f, 0.08f),
@@ -330,6 +385,16 @@ namespace Basis.Tests.Calibration
                 right.PoseLost = true;
                 BasisCalibrationLockInVisualizer.PredictAssignments(devices, eye, links);
                 Assert.IsFalse(links.ContainsKey(Role.RightFoot));
+                long before = System.GC.GetAllocatedBytesForCurrentThread();
+                for (int frame = 0; frame < 100; frame++)
+                {
+                    right.PoseLost = (frame & 1) == 0;
+                    BasisCalibrationLockInVisualizer.PredictAssignments(devices, eye, links);
+                }
+                long allocated = System.GC.GetAllocatedBytesForCurrentThread() - before;
+                Assert.AreEqual(0L, allocated, "Reacquiring a tracker should reuse the guide buffers");
+                Assert.AreSame(right, links[Role.RightFoot]);
+
                 master.RawValue = false;
                 BasisCalibrationLockInVisualizer.PredictAssignments(devices, eye, links);
                 Assert.IsEmpty(links);

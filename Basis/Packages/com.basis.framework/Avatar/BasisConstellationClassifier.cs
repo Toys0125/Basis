@@ -56,10 +56,18 @@ namespace Basis.Scripts.Avatar
         public int[] AssignedRole;                       // per sample: -1 or (int)BasisBoneTrackedRole
         public float[] AssignedScore;                    // per sample: assigned score (+inf for forced), NaN if unassigned
         public BasisConstellationAssignKind[] AssignedKind;
-        public BasisConstellationPrior[] Priors;         // full recentered prior set (pre enabled-filter), for visualization / score tables
+        public BasisConstellationPrior[] Priors = new BasisConstellationPrior[BasisConstellationClassifier.PriorCount];
         public float ArmReach;
         public float StanceReach;
         public int AssignedCount;
+
+        internal void EnsureCapacity(int capacity)
+        {
+            if (AssignedRole != null && AssignedRole.Length >= capacity) return;
+            AssignedRole = new int[capacity];
+            AssignedScore = new float[capacity];
+            AssignedKind = new BasisConstellationAssignKind[capacity];
+        }
 
         public bool TryGetRole(int sampleIndex, out BasisBoneTrackedRole role)
         {
@@ -72,6 +80,7 @@ namespace Basis.Scripts.Avatar
 
     public static class BasisConstellationClassifier
     {
+        internal const int PriorCount = 12;
         // -9 ≈ a combined 3-sigma fit. A tracker that can't beat this against any role is
         // left unassigned rather than forced into a bad slot.
         public const float AcceptThreshold = -9f;
@@ -140,14 +149,11 @@ namespace Basis.Scripts.Avatar
             float tolerance, System.Func<BasisBoneTrackedRole, bool> roleEnabled,
             BasisConstellationResult result)
         {
-            if (result.AssignedRole == null || result.AssignedRole.Length != count)
-            {
-                result.AssignedRole = new int[count];
-                result.AssignedScore = new float[count];
-                result.AssignedKind = new BasisConstellationAssignKind[count];
-            }
+            result.EnsureCapacity(count);
             result.AssignedCount = 0;
-            for (int i = 0; i < count; i++)
+            // Clear the spare slots too so a dropped tracker's old assignment cannot leak out.
+            int slots = result.AssignedRole.Length;
+            for (int i = 0; i < slots; i++)
             {
                 result.AssignedRole[i] = -1;
                 result.AssignedScore[i] = float.NaN;
@@ -173,24 +179,23 @@ namespace Basis.Scripts.Avatar
 
             // A disabled role cannot be scored and its dependants needn't wait for it.
             // Marking it used handles both without copying or resizing the prior array.
-            System.Span<bool> roleUsed = stackalloc bool[priors.Length];
+            int priorCount = priors.Length;
+            System.Span<bool> roleUsed = stackalloc bool[priorCount];
             bool anyEnabled = false;
-            for (int i = 0; i < priors.Length; i++)
+            for (int i = 0; i < priorCount; i++)
             {
                 roleUsed[i] = roleEnabled != null && !roleEnabled(priors[i].Role);
                 anyEnabled |= !roleUsed[i];
             }
             if (!anyEnabled || count == 0) return;
 
-            System.Span<bool> sampleUsed = count <= 32 ? stackalloc bool[count] : new bool[count];
-            sampleUsed.Clear();
             int assignedCount = 0;
 
-            assignedCount += ApplyForcedRoleOverrides(samples, count, priors, sampleUsed, roleUsed, result);
-            assignedCount += AssignHipsFirst(samples, count, priors, sampleUsed, roleUsed, result);
+            assignedCount += ApplyForcedRoleOverrides(samples, count, priors, roleUsed, result);
+            assignedCount += AssignHipsFirst(samples, count, priors, roleUsed, result);
 
-            assignedCount += AssignScored(samples, count, priors, sampleUsed, roleUsed, result, leftoverPass: false);
-            assignedCount += AssignScored(samples, count, priors, sampleUsed, roleUsed, result, leftoverPass: true);
+            assignedCount += AssignScored(samples, count, priors, roleUsed, result, leftoverPass: false);
+            assignedCount += AssignScored(samples, count, priors, roleUsed, result, leftoverPass: true);
 
             ApplyToeForwardConstraint(samples, count, BasisBoneTrackedRole.LeftFoot, BasisBoneTrackedRole.LeftToes, result);
             ApplyToeForwardConstraint(samples, count, BasisBoneTrackedRole.RightFoot, BasisBoneTrackedRole.RightToes, result);
@@ -245,7 +250,7 @@ namespace Basis.Scripts.Avatar
 
         private static BasisConstellationPrior[] BuildPriors(float armReach, float stanceReach, float toleranceScale, BasisConstellationPrior[] priors)
         {
-            priors ??= new BasisConstellationPrior[12];
+            if (priors == null || priors.Length != PriorCount) priors = new BasisConstellationPrior[PriorCount];
             int index = 0;
             void Add(BasisBoneTrackedRole role, float height, float lateral, float heightSigma, float lateralSigma)
             {
@@ -306,13 +311,14 @@ namespace Basis.Scripts.Avatar
             footHeight = null;
             int lowCount = 0;
             System.Span<int> low = stackalloc int[4]; // two feet and at most two toes
+            int limit = Mathf.Min(capacity, low.Length);
             for (int i = 0; i < count; i++)
             {
                 var s = samples[i];
                 if (Ignored(s) || Mathf.Abs(s.HeightRatio) > FootHeightCeiling) continue;
                 // Count before lateral filtering. Even a low sample inside the cap
                 // makes an over-capacity set ambiguous.
-                if (lowCount >= capacity || lowCount >= low.Length) return DefaultStanceRatio;
+                if (lowCount >= limit) return DefaultStanceRatio;
                 low[lowCount++] = i;
             }
 
@@ -455,7 +461,8 @@ namespace Basis.Scripts.Avatar
 
         public static int FindPriorIndex(BasisConstellationPrior[] priors, BasisBoneTrackedRole role)
         {
-            for (int i = 0; i < priors.Length; i++)
+            int count = priors.Length;
+            for (int i = 0; i < count; i++)
             {
                 if (priors[i].Role == role) return i;
             }
@@ -465,11 +472,8 @@ namespace Basis.Scripts.Avatar
         // Disabled prerequisites are marked used before scoring starts.
         private static bool IsRolePreconditionMet(BasisConstellationPrior[] priors, System.ReadOnlySpan<bool> roleUsed, BasisBoneTrackedRole dependsOn)
         {
-            for (int i = 0; i < priors.Length; i++)
-            {
-                if (priors[i].Role == dependsOn) return roleUsed[i];
-            }
-            return true;
+            int index = FindPriorIndex(priors, dependsOn);
+            return index < 0 || roleUsed[index];
         }
 
         private static bool IsAssignmentAllowed(BasisBoneTrackedRole role, BasisConstellationPrior[] priors, System.ReadOnlySpan<bool> roleUsed, bool leftoverPass)
@@ -487,12 +491,11 @@ namespace Basis.Scripts.Avatar
             return true;
         }
 
-        private static int ApplyForcedRoleOverrides(BasisConstellationSample[] samples, int count, BasisConstellationPrior[] priors, System.Span<bool> sampleUsed, System.Span<bool> roleUsed, BasisConstellationResult result)
+        private static int ApplyForcedRoleOverrides(BasisConstellationSample[] samples, int count, BasisConstellationPrior[] priors, System.Span<bool> roleUsed, BasisConstellationResult result)
         {
             int forced = 0;
             for (int s = 0; s < count; s++)
             {
-                if (sampleUsed[s]) continue;
                 if (samples[s].NearOrigin) continue;
                 if (samples[s].ForcedRole < 0) continue;
 
@@ -501,30 +504,27 @@ namespace Basis.Scripts.Avatar
 
                 // Role already taken by an earlier override (checked against the result itself so
                 // off-list roles are covered too — roleUsed only tracks the prior list).
-                // The losing pin is consumed rather than released: falling through to the scored
-                // passes would bind an explicitly-pinned tracker to an arbitrary other role.
                 bool roleTaken = false;
-                for (int p = 0; p < count; p++)
+                for (int p = 0; p < s; p++)
                 {
                     if (result.AssignedRole[p] == (int)forcedRole) { roleTaken = true; break; }
                 }
-                if (roleTaken)
-                {
-                    sampleUsed[s] = true;
-                    continue;
-                }
+                if (roleTaken) continue;
 
                 // roleIdx < 0 means the role is off-list; honor the override anyway
                 // and just skip the roleUsed bookkeeping (the classifier wasn't going to pick it).
                 Assign(result, s, forcedRole, float.PositiveInfinity, BasisConstellationAssignKind.Forced);
-                sampleUsed[s] = true;
                 if (roleIdx >= 0) roleUsed[roleIdx] = true;
                 forced++;
             }
             return forced;
         }
 
-        private static int AssignHipsFirst(BasisConstellationSample[] samples, int count, BasisConstellationPrior[] priors, System.Span<bool> sampleUsed, System.Span<bool> roleUsed, BasisConstellationResult result)
+        // A duplicate pin remains reserved even if the first tracker already claimed its role.
+        private static bool CanScore(in BasisConstellationSample sample, int assignedRole) =>
+            assignedRole < 0 && sample.ForcedRole < 0 && !Ignored(sample);
+
+        private static int AssignHipsFirst(BasisConstellationSample[] samples, int count, BasisConstellationPrior[] priors, System.Span<bool> roleUsed, BasisConstellationResult result)
         {
             int hipsIdx = FindPriorIndex(priors, BasisBoneTrackedRole.Hips);
             if (hipsIdx < 0 || roleUsed[hipsIdx]) return 0;
@@ -533,8 +533,7 @@ namespace Basis.Scripts.Avatar
             int bestSampleIdx = -1;
             for (int s = 0; s < count; s++)
             {
-                if (sampleUsed[s]) continue;
-                if (Ignored(samples[s])) continue;
+                if (!CanScore(samples[s], result.AssignedRole[s])) continue;
                 float score = Score(samples[s], priors[hipsIdx]);
                 if (score > bestScore)
                 {
@@ -545,17 +544,17 @@ namespace Basis.Scripts.Avatar
             if (bestSampleIdx < 0) return 0;
 
             Assign(result, bestSampleIdx, BasisBoneTrackedRole.Hips, bestScore, BasisConstellationAssignKind.HipsFirst);
-            sampleUsed[bestSampleIdx] = true;
             roleUsed[hipsIdx] = true;
             return 1;
         }
 
         // Each pass takes the best remaining sample/role pair until none clear its threshold.
         private static int AssignScored(BasisConstellationSample[] samples, int count, BasisConstellationPrior[] priors,
-            System.Span<bool> sampleUsed, System.Span<bool> roleUsed, BasisConstellationResult result, bool leftoverPass)
+            System.Span<bool> roleUsed, BasisConstellationResult result, bool leftoverPass)
         {
             float threshold = leftoverPass ? AcceptThreshold * LeftoverThresholdScale : AcceptThreshold;
             var kind = leftoverPass ? BasisConstellationAssignKind.Leftover : BasisConstellationAssignKind.Greedy;
+            int priorCount = priors.Length;
             int assigned = 0;
             while (true)
             {
@@ -564,9 +563,8 @@ namespace Basis.Scripts.Avatar
                 int bestRoleIdx = -1;
                 for (int s = 0; s < count; s++)
                 {
-                    if (sampleUsed[s]) continue;
-                    if (Ignored(samples[s])) continue;
-                    for (int r = 0; r < priors.Length; r++)
+                    if (!CanScore(samples[s], result.AssignedRole[s])) continue;
+                    for (int r = 0; r < priorCount; r++)
                     {
                         if (roleUsed[r]) continue;
                         if (!IsAssignmentAllowed(priors[r].Role, priors, roleUsed, leftoverPass)) continue;
@@ -583,7 +581,6 @@ namespace Basis.Scripts.Avatar
                 if (bestSampleIdx < 0) break;
 
                 Assign(result, bestSampleIdx, priors[bestRoleIdx].Role, bestScore, kind);
-                sampleUsed[bestSampleIdx] = true;
                 roleUsed[bestRoleIdx] = true;
                 assigned++;
             }

@@ -87,7 +87,6 @@ namespace Basis.Scripts.Device_Management.Devices.Unity_Spatial_Tracking
             PoseLost = true;
             if (!SteamVR.active || SteamVR.instance == null || SteamVR.instance.compositor == null)
             {
-                BasisDebug.LogError("Can't Poll SteamVR was not active");
                 return false;
             }
             // Pull latest pose directly from compositor (SteamVR way)

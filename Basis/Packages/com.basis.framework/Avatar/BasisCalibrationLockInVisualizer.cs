@@ -21,10 +21,10 @@ namespace Basis.Scripts.Avatar
         private static readonly Color FarColor = new Color(1f, 0.45f, 0.12f, 1f);
         private static readonly Color LockedColor = new Color(0.15f, 1f, 0.35f, 1f);
         private static bool active, registered;
-        private static readonly Dictionary<BasisBoneTrackedRole, int> balls = new Dictionary<BasisBoneTrackedRole, int>();
-        private static readonly Dictionary<BasisBoneTrackedRole, int> lines = new Dictionary<BasisBoneTrackedRole, int>();
-        private static readonly Dictionary<BasisBoneTrackedRole, BasisInput> assignments = new();
+        private static readonly Dictionary<BasisBoneTrackedRole, (int Ball, int Line)> markers = new(16);
+        private static readonly Dictionary<BasisBoneTrackedRole, BasisInput> assignments = new(16);
         private static readonly BasisAvatarIKStageCalibration.TrackerPrediction preview = new();
+        private static BasisObservableList<BasisInput> trackedDevices;
         private static float nextPrediction;
         private const float PredictionInterval = 1f / 15f;
         public static void Begin()
@@ -33,26 +33,50 @@ namespace Basis.Scripts.Avatar
             nextPrediction = 0f;
             if (!registered)
             {
+                BasisTrackerRoleOverride.EnsureLoaded();
+                trackedDevices = BasisDeviceManagement.Instance?.AllInputDevices;
+                if (trackedDevices != null)
+                {
+                    ReservePrediction();
+                    trackedDevices.OnListChanged += ReservePrediction;
+                }
+                foreach (var role in BasisAvatarIKStageCalibration.desiredOrder)
+                {
+                    if (BasisBoneTrackedRoleCommonCheck.CheckItsFBTracker(role)) CreateMarker(role);
+                }
                 BasisLocalPlayer.AfterSimulateOnRender.AddAction(RenderPriority, OnRender);
                 registered = true;
             }
         }
+        private static void ReservePrediction() => preview.EnsureCapacity(trackedDevices.Count);
+
         public static void End()
         {
             active = false;
             if (registered)
             {
                 BasisLocalPlayer.AfterSimulateOnRender.RemoveAction(RenderPriority, OnRender);
+                if (trackedDevices != null) trackedDevices.OnListChanged -= ReservePrediction;
+                trackedDevices = null;
                 registered = false;
             }
-            DestroyAll();
+            foreach (var marker in markers.Values)
+            {
+                SafeDestroy(marker.Ball);
+                SafeDestroy(marker.Line);
+            }
+            markers.Clear();
+            assignments.Clear();
+            preview.Clear();
         }
         private static void OnRender()
         {
             BasisLocalPlayer player = BasisLocalPlayer.Instance;
             if (!active || !Enabled || player == null || player.LocalBoneDriver == null || !player.LocalBoneDriver.HasControls)
             {
-                DestroyAll();
+                foreach (var entry in markers) SetVisible(entry.Value, false);
+                assignments.Clear();
+                nextPrediction = 0f;
                 return;
             }
 
@@ -94,11 +118,7 @@ namespace Basis.Scripts.Avatar
 
                 // Only the bones the user can drive with a full-body tracker (skips hands / head /
                 // upper limbs, which keep their roles and are never lock-in targets).
-                if (!BasisBoneTrackedRoleCommonCheck.CheckItsFBTracker(role))
-                {
-                    HideRole(role);
-                    continue;
-                }
+                if (!markers.TryGetValue(role, out var marker)) continue;
 
                 var control = boneDriver.Controls[i];
                 // No assignment means no marker or link, even if a different puck
@@ -106,7 +126,7 @@ namespace Basis.Scripts.Avatar
                 if (control == null || !assignments.TryGetValue(role, out BasisInput tracker)
                     || tracker == null || !tracker.HasUsableCalibrationPose)
                 {
-                    HideRole(role);
+                    SetVisible(marker, false);
                     continue;
                 }
 
@@ -134,8 +154,12 @@ namespace Basis.Scripts.Avatar
                 float diameter = BasisCalibrationLockInCore.ProximityRadius(weight, minDiam, maxDiam);
                 Color color = Color.Lerp(FarColor, LockedColor, colorWeight);
 
-                EnsureBall(role, bonePos, diameter, color);
-                EnsureLine(role, trackerPos, bonePos, lineWidth, color);
+                // A global gizmo reset invalidates all handles. Normal tracking loss just hides them.
+                if (!BasisGizmoManager.Exists(marker.Ball) || !BasisGizmoManager.Exists(marker.Line))
+                    marker = CreateMarker(role);
+                BasisGizmoManager.UpdateSphereGizmo(marker.Ball, bonePos, diameter, color);
+                BasisGizmoManager.UpdateLineGizmo(marker.Line, trackerPos, bonePos, lineWidth, color);
+                SetVisible(marker, true);
             }
         }
 
@@ -145,73 +169,33 @@ namespace Basis.Scripts.Avatar
             output.Clear();
             if (!Basis.BasisUI.BasisSettingsDefaults.EnableFBT.RawValue
                 || !BasisAvatarIKStageCalibration.TryPredictTrackers(devices, eyeHeight, preview, poll: false)) return;
-            for (int i = 0; i < preview.Inputs.Count; i++)
+            int count = preview.Inputs.Count;
+            for (int i = 0; i < count; i++)
             {
                 if (preview.Result.TryGetRole(i, out var role)) output[role] = preview.Inputs[i];
             }
             preview.Clear();
         }
 
-        // Create-or-update, robust to the debug gizmo pool being wiped (ShowGizmos toggled off).
-        private static void EnsureBall(BasisBoneTrackedRole role, Vector3 pos, float diameter, Color color)
+        private static (int Ball, int Line) CreateMarker(BasisBoneTrackedRole role)
         {
-            if (balls.TryGetValue(role, out int id) && BasisGizmoManager.Exists(id))
+            if (markers.TryGetValue(role, out var old))
             {
-                BasisGizmoManager.UpdateSphereGizmo(id, pos, Vector3.one * diameter);
-                BasisGizmoManager.UpdateGizmoColor(id, color);
-                return;
+                SafeDestroy(old.Ball);
+                SafeDestroy(old.Line);
             }
-            if (BasisGizmoManager.CreateSphereGizmo($"LockIn_{role}", out id, pos, diameter, color))
-            {
-                balls[role] = id;
-            }
+            BasisGizmoManager.CreateSphereGizmo("LockIn", out int ball, Vector3.zero, 0f, FarColor);
+            BasisGizmoManager.CreateLineGizmo("LockInLink", out int line, Vector3.zero, Vector3.zero, 0f, FarColor);
+            var marker = (ball, line);
+            SetVisible(marker, false);
+            markers[role] = marker;
+            return marker;
         }
-        private static void EnsureLine(BasisBoneTrackedRole role, Vector3 trackerPos, Vector3 bonePos, float width, Color color)
+
+        private static void SetVisible((int Ball, int Line) marker, bool visible)
         {
-            if (lines.TryGetValue(role, out int id) && BasisGizmoManager.Exists(id))
-            {
-                BasisGizmoManager.UpdateLineGizmo(id, trackerPos, bonePos);
-                BasisGizmoManager.UpdateGizmoColor(id, color);
-                return;
-            }
-            if (BasisGizmoManager.CreateLineGizmo($"LockInLink_{role}", out id, trackerPos, bonePos, width, color))
-            {
-                lines[role] = id;
-            }
-        }
-        private static void HideRole(BasisBoneTrackedRole role)
-        {
-            if (balls.TryGetValue(role, out int ballId))
-            {
-                SafeDestroy(ballId);
-                balls.Remove(role);
-            }
-            if (lines.TryGetValue(role, out int lineId))
-            {
-                SafeDestroy(lineId);
-                lines.Remove(role);
-            }
-        }
-        private static void DestroyAll()
-        {
-            assignments.Clear();
-            nextPrediction = 0f;
-            if (balls.Count > 0)
-            {
-                foreach (KeyValuePair<BasisBoneTrackedRole, int> kvp in balls)
-                {
-                    SafeDestroy(kvp.Value);
-                }
-                balls.Clear();
-            }
-            if (lines.Count > 0)
-            {
-                foreach (KeyValuePair<BasisBoneTrackedRole, int> kvp in lines)
-                {
-                    SafeDestroy(kvp.Value);
-                }
-                lines.Clear();
-            }
+            BasisGizmoManager.SetGizmoActive(marker.Ball, visible);
+            BasisGizmoManager.SetGizmoActive(marker.Line, visible);
         }
         // The debug ShowGizmos teardown wipes the manager's pools out from under our cached IDs;
         // only call DestroyGizmo when the ID is still live so we don't log spurious warnings.

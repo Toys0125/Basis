@@ -115,6 +115,19 @@ namespace Basis.Scripts.Avatar
             public BasisConstellationSample[] Samples = new BasisConstellationSample[16];
             public List<BasisInput> Rejected;
             public readonly BasisConstellationResult Result = new();
+            public readonly System.Func<BasisBoneTrackedRole, bool> IsRoleEnabled = RoleEnabled;
+
+            // Reserve for connected devices. Pose loss and recovery change the active count only.
+            public void EnsureCapacity(int deviceCount)
+            {
+                if (deviceCount > Samples.Length)
+                {
+                    int capacity = Mathf.Max(deviceCount, Samples.Length * 2);
+                    Samples = new BasisConstellationSample[capacity];
+                    Inputs.Capacity = capacity;
+                }
+                Result.EnsureCapacity(Samples.Length);
+            }
 
             public void Clear()
             {
@@ -825,12 +838,12 @@ namespace Basis.Scripts.Avatar
             prediction.EyeHeight = eyeHeight;
             prediction.BodyOrigin = bodyOrigin;
             prediction.BodyRotation = bodyRot;
-            if (devices.Count > prediction.Samples.Length)
-                prediction.Samples = new BasisConstellationSample[devices.Count];
+            int deviceCount = devices.Count;
+            prediction.EnsureCapacity(deviceCount);
             Quaternion bodyRotInv = Quaternion.Inverse(bodyRot);
             var leftHand = BasisConstellationHand.None;
             var rightHand = BasisConstellationHand.None;
-            for (int i = 0; i < devices.Count; i++)
+            for (int i = 0; i < deviceCount; i++)
             {
                 BasisInput input = devices[i];
                 if (input == null) continue;
@@ -868,7 +881,7 @@ namespace Basis.Scripts.Avatar
             }
 
             BasisConstellationClassifier.ClassifyInto(prediction.Samples, prediction.Inputs.Count,
-                leftHand, rightHand, GetCalibrationTolerance(), RoleEnabled, prediction.Result);
+                leftHand, rightHand, GetCalibrationTolerance(), prediction.IsRoleEnabled, prediction.Result);
             return true;
         }
 
@@ -879,7 +892,8 @@ namespace Basis.Scripts.Avatar
         {
             if (devices != null)
             {
-                for (int i = 0; i < devices.Count; i++)
+                int deviceCount = devices.Count;
+                for (int i = 0; i < deviceCount; i++)
                 {
                     BasisInput input = devices[i];
                     if (input == null || !input.TryGetRole(out var role)) continue;

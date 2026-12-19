@@ -63,7 +63,8 @@ namespace Basis.Scripts.Device_Management.Devices
         /// Vertical lift applied to the last pose. Cached samples retain their original lift
         /// across playspace changes, and sources that supply unshifted poses leave it at zero.
         /// </summary>
-        public float PoseVerticalLift { get; protected set; }
+        [System.NonSerialized]
+        public float PoseVerticalLift;
 
         public bool HasUsableCalibrationPose => !IgnoresPose && !PoseLost
             && BasisCalibrationMath.IsUsableTrackerPosition(UnscaledDeviceCoord.position, PoseVerticalLift)

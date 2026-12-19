@@ -99,7 +99,6 @@ namespace Basis.Scripts.Device_Management.Devices.OpenVR
             if (!SteamVR.active)
             {
                 PoseLost = true;
-                BasisDebug.LogError("Can't Poll SteamVR was not active");
                 return;
             }
 

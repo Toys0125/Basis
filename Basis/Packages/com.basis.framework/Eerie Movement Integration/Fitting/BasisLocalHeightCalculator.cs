@@ -1,4 +1,3 @@
-using Unity.Scripting.LifecycleManagement;
 using Basis.Scripts.Avatar;
 using Basis.Scripts.BasisSdk.Players;
 using Basis.Scripts.Device_Management;
@@ -6,8 +5,7 @@ using Basis.Scripts.Device_Management.Devices;
 using Basis.Scripts.Drivers;
 using Basis.Scripts.TransformBinders.BoneControl;
 using UnityEngine;
-[AutoStaticsCleanup]
-public static partial class BasisLocalHeightCalculator
+public static class BasisLocalHeightCalculator
 {
     public static void CalculatePlayerHipHeight()
     {
@@ -159,8 +157,6 @@ public static partial class BasisLocalHeightCalculator
         return true;
     }
 
-    private static readonly System.Collections.Generic.List<BasisCalibrationMath.FloorTracker> floorTrackers = new(2);
-
     // Keep the feet in the same tracking space as the head. Body evidence uses the
     // last frame poll for both, while an explicit measurement refreshes both.
     internal static bool TryGetTrackedFloor(Vector3 head, out float floorY, bool poll = false)
@@ -169,18 +165,19 @@ public static partial class BasisLocalHeightCalculator
         var manager = BasisDeviceManagement.Instance;
         if (manager == null) return false;
 
-        floorTrackers.Clear();
+        BasisCalibrationMath.FloorPair pair = default;
         var devices = manager.AllInputDevices;
-        for (int i = 0; i < devices.Count; i++)
+        int count = devices.Count;
+        for (int i = 0; i < count; i++)
         {
             BasisInput input = devices[i];
             if (input == null || input.IsLinked || input is BasisTouchInputDevice || !input.TryGetRole(out var role)) continue;
             if (role != BasisBoneTrackedRole.LeftFoot && role != BasisBoneTrackedRole.RightFoot) continue;
             if (BasisIgnoredCalibrationTrackers.ShouldIgnore(input)) continue;
             if (poll) input.PollCalibrationPose();
-            floorTrackers.Add(new BasisCalibrationMath.FloorTracker(role, input.UnscaledDeviceCoord.position, input.HasUsableCalibrationPose, input.PoseVerticalLift));
+            if (input.HasUsableCalibrationPose) pair.AddValidPose(role, input.UnscaledDeviceCoord.position);
         }
-        return BasisCalibrationMath.TryEstimateFloorFromTrackers(floorTrackers, head, out floorY);
+        return pair.TryEstimateFloor(head, out floorY);
     }
     public static void CalculateAvatarEyeHeight()
     {

@@ -132,6 +132,31 @@ namespace Basis.Framework.Tests
         }
 
         [Test]
+        public void DuplicateLiveFootRejectsFloorUntilItsPoseIsLost()
+        {
+            var duplicate = Add<TestInput>(Role.RightFoot, right.UnscaledDeviceCoord.position);
+            Assert.IsFalse(BasisLocalHeightCalculator.TryGetTrackedFloor(head.UnscaledDeviceCoord.position, out _));
+            duplicate.PoseLost = true;
+            Assert.IsTrue(BasisLocalHeightCalculator.TryGetTrackedFloor(head.UnscaledDeviceCoord.position, out _));
+        }
+
+        [Test]
+        public void CachedFloorWithIndexedTrackerNamesDoesNotAllocate()
+        {
+            BasisSettingsDefaults.IgnoreHandTrackingDevices.RawValue = true;
+            left.DeviceSerial = "  LHR-001  ";
+            left.UniqueDeviceIdentifier = "4|vr_tracker_vive_3_0";
+            right.UniqueDeviceIdentifier = "7|vr_tracker_vive_3_0";
+            var headPosition = head.UnscaledDeviceCoord.position;
+            Assert.IsTrue(BasisLocalHeightCalculator.TryGetTrackedFloor(headPosition, out _));
+            long before = System.GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 100; i++)
+                BasisLocalHeightCalculator.TryGetTrackedFloor(headPosition, out _);
+            long allocated = System.GC.GetAllocatedBytesForCurrentThread() - before;
+            Assert.AreEqual(0L, allocated);
+        }
+
+        [Test]
         public void LinkedLostIgnoredAndTouchInputsCannotSupplyAMissingFoot()
         {
             bool HasFloor() => BasisLocalHeightCalculator.TryGetTrackedFloor(head.UnscaledDeviceCoord.position, out _);

@@ -135,26 +135,48 @@ public static class BasisCalibrationMath
 
     public static bool TryEstimateFloorFromTrackers(IReadOnlyList<FloorTracker> trackers, Vector3 head, out float floorHeight)
     {
-        floorHeight = 0f;
-        if (trackers == null || !float.IsFinite(head.sqrMagnitude)) return false;
-        Vector3? left = null, right = null;
-        for (int i = 0; i < trackers.Count; i++)
+        FloorPair pair = default;
+        int count = trackers?.Count ?? 0;
+        for (int i = 0; i < count; i++)
         {
             var tracker = trackers[i];
-            if (!tracker.PoseValid) continue;
-            if (tracker.Role == BasisBoneTrackedRole.LeftFoot)
+            if (tracker.PoseValid) pair.AddValidPose(tracker.Role, tracker.Position);
+        }
+        return pair.TryEstimateFloor(head, out floorHeight);
+    }
+
+    // Accumulate directly while walking devices. A duplicate live binding makes
+    // the pair ambiguous, even when the two reported positions agree.
+    internal struct FloorPair
+    {
+        private Vector3? left, right;
+        private bool duplicate;
+
+        public void AddValidPose(BasisBoneTrackedRole role, Vector3 position)
+        {
+            if (role == BasisBoneTrackedRole.LeftFoot)
             {
-                if (left.HasValue) return false;
-                left = tracker.Position;
+                duplicate |= left.HasValue;
+                left = position;
             }
-            if (tracker.Role == BasisBoneTrackedRole.RightFoot)
+            else if (role == BasisBoneTrackedRole.RightFoot)
             {
-                if (right.HasValue) return false;
-                right = tracker.Position;
+                duplicate |= right.HasValue;
+                right = position;
             }
         }
-        if (!left.HasValue || !right.HasValue) return false;
-        Vector3 a = left.Value, b = right.Value;
+
+        public bool TryEstimateFloor(Vector3 head, out float floorHeight)
+        {
+            floorHeight = 0f;
+            return !duplicate && left.HasValue && right.HasValue && float.IsFinite(head.sqrMagnitude)
+                && TryEstimateFloorFromPair(left.Value, right.Value, head, out floorHeight);
+        }
+    }
+
+    private static bool TryEstimateFloorFromPair(Vector3 a, Vector3 b, Vector3 head, out float floorHeight)
+    {
+        floorHeight = 0f;
         if (Mathf.Abs(a.y - b.y) > FootBandMeters) return false;
 
         float floor = Mathf.Min(a.y, b.y) - FootMountAllowanceMeters;

@@ -55,7 +55,6 @@ namespace Basis.Scripts.Device_Management.Devices.OpenVR
             result = SteamVR.instance.compositor.GetLastPoseForTrackedDeviceIndex(Device.deviceIndex, ref devicePose, ref deviceGamePose);
             if (result != EVRCompositorError.None)
             {
-                BasisDebug.LogError("Error getting device pose: " + result);
                 return false;
             }
             if (!devicePose.bPoseIsValid)
