@@ -2,11 +2,13 @@ using System.Collections.Generic;
 using System.Reflection;
 using Basis.BasisUI;
 using Basis.Scripts.Avatar;
+using Basis.Scripts.Device_Management;
 using Basis.Scripts.Device_Management.Devices;
 using NUnit.Framework;
 using UnityEngine;
 using Role = Basis.Scripts.TransformBinders.BoneControl.BasisBoneTrackedRole;
 using Classifier = Basis.Scripts.Avatar.BasisConstellationClassifier;
+using TrackerCalibration = Basis.Scripts.Avatar.BasisAvatarIKStageCalibration;
 
 namespace Basis.Tests.Calibration
 {
@@ -59,12 +61,45 @@ namespace Basis.Tests.Calibration
         }
 
         [Test]
+        public void ReusedPrediction_ResetsAssignmentsAndMeasuredPriorsWhenSettingsChange()
+        {
+            var samples = new[] { Sample(-0.14f, 0.09f), Sample(0.14f, 0.09f) };
+            var result = Classify(samples);
+            var roles = result.AssignedRole;
+            var priors = result.Priors;
+            Assert.AreEqual(2, result.AssignedCount);
+            samples[1].NearOrigin = true;
+            Classifier.ClassifyInto(samples, samples.Length, default, default, 1f, _ => false, result);
+            Assert.AreSame(roles, result.AssignedRole);
+            Assert.AreSame(priors, result.Priors);
+            Assert.AreEqual(0, result.AssignedCount);
+            Assert.AreEqual(Classifier.DefaultStanceRatio, result.StanceReach);
+            Assert.AreEqual(0.05f, result.Priors[Classifier.FindPriorIndex(result.Priors, Role.LeftFoot)].ExpectedHeightRatio);
+            for (int i = 0; i < samples.Length; i++)
+            {
+                Assert.IsFalse(result.TryGetRole(i, out _));
+                Assert.IsTrue(float.IsNaN(result.AssignedScore[i]));
+                Assert.AreEqual(BasisConstellationAssignKind.None, result.AssignedKind[i]);
+            }
+        }
+
+        [Test]
         public void FeetAndToes_RetainTheirAssignments()
         {
             var result = Classify(new[] { Sample(-0.14f, 0.08f), Sample(0.14f, 0.08f),
                 Sample(-0.14f, 0.02f, 0.12f), Sample(0.14f, 0.02f, 0.12f) });
             CollectionAssert.AreEqual(new[] { (int)Role.LeftFoot, (int)Role.RightFoot, (int)Role.LeftToes, (int)Role.RightToes }, result.AssignedRole);
             Assert.AreEqual(0.14f, result.StanceReach, 1e-5f);
+        }
+
+        [TestCase(0.02f, 0.08f, 0.08f)]
+        [TestCase(0.01f, 0.03f, 0.02f)]
+        public void Stance_MirroredPairPrefersFootMountOverToe(float leftHeight, float rightHeight, float footHeight)
+        {
+            var pair = new[] { Sample(-0.14f, leftHeight), Sample(0.14f, rightHeight) };
+            Assert.AreEqual(0.14f, Classifier.EstimateStanceWidth(pair, pair.Length), 1e-5f);
+            var priors = Classify(pair).Priors;
+            Assert.AreEqual(footHeight, priors[Classifier.FindPriorIndex(priors, Role.LeftFoot)].ExpectedHeightRatio, 1e-5f);
         }
 
         [Test]
@@ -113,10 +148,121 @@ namespace Basis.Tests.Calibration
 
         class TestInput : BasisInput
         {
-            public override void LateDoPollData() => Assert.Fail("the guide must use the render poll");
+            public bool CanPoll;
+            public override void LateDoPollData() => Assert.IsTrue(CanPoll, "the guide must use the render poll");
             public override void ShowTrackedVisual() { }
             public override void PlayHaptic(float duration, float amplitude, float frequency) { }
             public override void PlaySoundEffect(string soundEffectName, float volume) { }
+        }
+
+        private static TestInput CreateInput(GameObject owner, Vector3 position, Quaternion rotation, Role? role = null)
+        {
+            var input = owner.AddComponent<TestInput>();
+            input.UnscaledDeviceCoord.position = position;
+            input.UnscaledDeviceCoord.rotation = rotation;
+            if (role.HasValue)
+            {
+                typeof(BasisInput).GetField("trackedRole", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(input, role.Value);
+                input.hasRoleAssigned = true;
+            }
+            return input;
+        }
+
+        [Test]
+        public void DisabledPinAndMasterSwitch_ExcludeTrackersFromBothAutoAndGuide()
+        {
+            const string id = "test-disabled-foot-pin";
+            var previousManager = BasisDeviceManagement.Instance;
+            var master = BasisSettingsDefaults.EnableFBT;
+            var left = BasisSettingsDefaults.FBIKLeftFootUseCalibration;
+            var right = BasisSettingsDefaults.FBIKRightFootUseCalibration;
+            bool oldMaster = master.RawValue, oldLeft = left.RawValue, oldRight = right.RawValue;
+            var rig = new GameObject("tracker eligibility");
+            rig.SetActive(false);
+            try
+            {
+                BasisDeviceManagement.Instance = rig.AddComponent<BasisDeviceManagement>();
+                var devices = BasisDeviceManagement.Instance.AllInputDevices;
+                devices.Add(CreateInput(rig, Vector3.up * 1.7f, Quaternion.identity, Role.CenterEye));
+                var tracker = CreateInput(rig, new Vector3(-0.2f, 0.08f, 0f), Quaternion.identity, Role.RightFoot);
+                tracker.UniqueDeviceIdentifier = id;
+                devices.Add(tracker);
+                var links = new Dictionary<Role, BasisInput>();
+                master.RawValue = left.RawValue = true;
+                right.RawValue = false;
+
+                // A previous binding may be reassigned, but an explicit pin cannot be.
+                Assert.IsTrue(TrackerCalibration.HasFbTrackerCandidates());
+                BasisCalibrationLockInVisualizer.PredictAssignments(devices, 1.7f, links);
+                Assert.AreSame(tracker, links[Role.LeftFoot]);
+                BasisTrackerRoleOverride.SetRuntimeOverride(id, Role.RightFoot);
+                Assert.IsFalse(TrackerCalibration.HasFbTrackerCandidates());
+                BasisCalibrationLockInVisualizer.PredictAssignments(devices, 1.7f, links);
+                Assert.IsEmpty(links);
+                right.RawValue = true;
+                Assert.IsTrue(TrackerCalibration.HasFbTrackerCandidates());
+                BasisCalibrationLockInVisualizer.PredictAssignments(devices, 1.7f, links);
+                Assert.AreSame(tracker, links[Role.RightFoot]);
+                master.RawValue = false;
+                Assert.IsFalse(TrackerCalibration.HasFbTrackerCandidates());
+                BasisCalibrationLockInVisualizer.PredictAssignments(devices, 1.7f, links);
+                Assert.IsEmpty(links);
+            }
+            finally
+            {
+                BasisTrackerRoleOverride.ClearRuntimeOverride(id);
+                master.RawValue = oldMaster;
+                left.RawValue = oldLeft;
+                right.RawValue = oldRight;
+                BasisDeviceManagement.Instance = previousManager;
+                Object.DestroyImmediate(rig);
+            }
+        }
+
+        [Test]
+        public void Calibration_ReportsRejectedTrackersWithoutShiftingScoredIndices()
+        {
+            var rig = new GameObject("tracker diagnostics");
+            rig.SetActive(false);
+            var master = BasisSettingsDefaults.EnableFBT;
+            var left = BasisSettingsDefaults.FBIKLeftFootUseCalibration;
+            bool oldMaster = master.RawValue, oldLeft = left.RawValue;
+            try
+            {
+                master.RawValue = left.RawValue = true;
+                var head = CreateInput(rig, Vector3.up * 1.7f, Quaternion.Euler(90f, 0f, 0f), Role.CenterEye);
+                var missing = CreateInput(rig, Vector3.zero, Quaternion.identity);
+                var lost = CreateInput(rig, Vector3.up, Quaternion.identity);
+                missing.UniqueDeviceIdentifier = "";
+                lost.UniqueDeviceIdentifier = "lost tracker";
+                lost.PoseLost = true;
+                var foot = CreateInput(rig, new Vector3(-0.2f, 0.08f, 0f), Quaternion.identity);
+                var hand = CreateInput(rig, new Vector3(2f, 1.5f, 0f), Quaternion.identity, Role.RightHand);
+                var devices = new[] { head, missing, lost, foot, hand };
+                foreach (var input in devices) input.CanPoll = true;
+                var prediction = new TrackerCalibration.TrackerPrediction();
+                Assert.IsTrue(TrackerCalibration.TryPredictTrackers(devices, 1.7f, prediction, poll: true));
+                Assert.AreEqual(Classifier.DefaultArmReachRatio, prediction.Result.ArmReach);
+                Assert.AreEqual(1, prediction.Inputs.Count);
+                Assert.AreSame(foot, prediction.Inputs[0]);
+                Assert.IsTrue(prediction.Result.TryGetRole(0, out var role));
+                Assert.AreEqual(Role.LeftFoot, role);
+                var snapshots = new List<TrackerCalibration.ConstellationDebug.DebugSample>();
+                TrackerCalibration.CaptureSampleSnapshots(prediction, snapshots);
+                Assert.AreEqual(3, snapshots.Count);
+                Assert.AreEqual("(unknown)", snapshots[0].DeviceId);
+                Assert.AreEqual("(unknown)", snapshots[1].DeviceId);
+                Assert.AreEqual("lost tracker", snapshots[2].DeviceId);
+                Assert.IsFalse(snapshots[0].Stale);
+                Assert.IsTrue(snapshots[1].Stale && snapshots[1].NearOrigin);
+                Assert.IsTrue(snapshots[2].Stale && !snapshots[2].NearOrigin);
+            }
+            finally
+            {
+                master.RawValue = oldMaster;
+                left.RawValue = oldLeft;
+                Object.DestroyImmediate(rig);
+            }
         }
 
         [Test]
@@ -139,15 +285,8 @@ namespace Basis.Tests.Calibration
             {
                 var go = new GameObject("calibration test");
                 go.SetActive(false); // no runtime tracking lifecycle in edit mode
-                var input = go.AddComponent<TestInput>();
+                var input = CreateInput(go, position, facing, role);
                 devices.Add(input);
-                input.UnscaledDeviceCoord.position = position;
-                input.UnscaledDeviceCoord.rotation = facing;
-                if (role.HasValue)
-                {
-                    typeof(BasisInput).GetField("trackedRole", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(input, role.Value);
-                    input.hasRoleAssigned = true;
-                }
                 return input;
             }
 

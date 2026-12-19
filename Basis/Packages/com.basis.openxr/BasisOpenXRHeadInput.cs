@@ -75,8 +75,7 @@ public class BasisOpenXRHeadInput : BasisInput
         if ((state & TrackingStateRotation) != 0)
         {
             Quaternion rotation = _rotationAction.ReadValue<Quaternion>();
-            float lengthSq = rotation.x * rotation.x + rotation.y * rotation.y + rotation.z * rotation.z + rotation.w * rotation.w;
-            if (lengthSq > 0.5f && lengthSq < 2f)
+            if (BasisCalibrationMath.IsUsableRotation(rotation))
             {
                 rotationValid = true;
                 UnscaledDeviceCoord.rotation = rotation;

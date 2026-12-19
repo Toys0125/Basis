@@ -286,7 +286,8 @@ public class BasisOpenXRHandInput : BasisInputController
         PollPose();
         if (_pointerPositionControl != null)
         {
-            ComputeUnscaledDeviceCoord(ref PointerPositionYScaled, _pointerPositionControl.ReadValue());
+            PointerPositionYScaled.position = _pointerPositionControl.ReadValue();
+            PointerPositionYScaled.position.y += UnscaledVerticalLift();
         }
 
         UpdateRaycastOffset();
@@ -348,8 +349,7 @@ public class BasisOpenXRHandInput : BasisInputController
     }
     private static bool ValidPose(Vector3 position, Quaternion rotation)
     {
-        float lengthSq = rotation.x * rotation.x + rotation.y * rotation.y + rotation.z * rotation.z + rotation.w * rotation.w;
-        return lengthSq > 0.5f && lengthSq < 2f && float.IsFinite(position.x + position.y + position.z);
+        return BasisCalibrationMath.IsUsableRotation(rotation) && float.IsFinite(position.x + position.y + position.z);
     }
     public BasisCalibratedCoords PointerPositionYScaled;
     /// <summary>

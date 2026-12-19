@@ -24,6 +24,7 @@ namespace Basis.Scripts.Avatar
         private static readonly Dictionary<BasisBoneTrackedRole, int> balls = new Dictionary<BasisBoneTrackedRole, int>();
         private static readonly Dictionary<BasisBoneTrackedRole, int> lines = new Dictionary<BasisBoneTrackedRole, int>();
         private static readonly Dictionary<BasisBoneTrackedRole, BasisInput> assignments = new();
+        private static readonly BasisAvatarIKStageCalibration.TrackerPrediction preview = new();
         private static float nextPrediction;
         private const float PredictionInterval = 1f / 15f;
         public static void Begin()
@@ -142,12 +143,13 @@ namespace Basis.Scripts.Avatar
         public static void PredictAssignments(IList<BasisInput> devices, float eyeHeight, Dictionary<BasisBoneTrackedRole, BasisInput> output)
         {
             output.Clear();
-            var prediction = BasisAvatarIKStageCalibration.PredictTrackers(devices, eyeHeight, poll: false);
-            if (prediction == null) return;
-            for (int i = 0; i < prediction.Samples.Count; i++)
+            if (!Basis.BasisUI.BasisSettingsDefaults.EnableFBT.RawValue
+                || !BasisAvatarIKStageCalibration.TryPredictTrackers(devices, eyeHeight, preview, poll: false)) return;
+            for (int i = 0; i < preview.Inputs.Count; i++)
             {
-                if (prediction.Result.TryGetRole(i, out var role)) output[role] = prediction.Samples[i].Input;
+                if (preview.Result.TryGetRole(i, out var role)) output[role] = preview.Inputs[i];
             }
+            preview.Clear();
         }
 
         // Create-or-update, robust to the debug gizmo pool being wiped (ShowGizmos toggled off).

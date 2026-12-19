@@ -100,12 +100,18 @@ public static class BasisCalibrationMath
     {
         return recapture || !hasGenuine;
     }
-    // Reject missing polls in the first centimetre around the tracking origin, as
-    // well as non-finite positions. Hardware also checks before injecting a lift.
-    public static bool IsUsableTrackerPosition(Vector3 position)
+    // A missing poll is near the raw tracking origin, which moves with the applied lift.
+    public static bool IsUsableTrackerPosition(Vector3 position, float verticalLift = 0f)
     {
+        position.y -= verticalLift;
         float distanceSq = position.sqrMagnitude;
         return distanceSq >= 1e-4f && float.IsFinite(distanceSq);
+    }
+
+    public static bool IsUsableRotation(Quaternion rotation)
+    {
+        float lengthSq = Quaternion.Dot(rotation, rotation);
+        return lengthSq > 0.5f && lengthSq < 2f;
     }
 
     // Retain the existing mount approximation and maximum height spread. Neither is
@@ -119,11 +125,11 @@ public static class BasisCalibrationMath
         public readonly Vector3 Position;
         public readonly bool PoseValid;
 
-        public FloorTracker(BasisBoneTrackedRole role, Vector3 position, bool poseValid)
+        public FloorTracker(BasisBoneTrackedRole role, Vector3 position, bool poseValid, float verticalLift = 0f)
         {
             Role = role;
             Position = position;
-            PoseValid = poseValid && IsUsableTrackerPosition(position);
+            PoseValid = poseValid && IsUsableTrackerPosition(position, verticalLift);
         }
     }
 

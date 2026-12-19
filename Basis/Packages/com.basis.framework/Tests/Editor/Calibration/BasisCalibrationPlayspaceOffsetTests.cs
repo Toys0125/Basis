@@ -1,5 +1,9 @@
 using System.Collections.Generic;
 using Basis.Scripts.Avatar;
+using Basis.Scripts.Device_Management;
+using Basis.Scripts.Device_Management.Devices;
+using Basis.Scripts.Device_Management.Devices.Simulation;
+using Basis.Scripts.Drivers;
 using Basis.Scripts.TransformBinders.BoneControl;
 using NUnit.Framework;
 using UnityEngine;
@@ -271,6 +275,62 @@ namespace Basis.Tests.Calibration
         }
 
         [Test]
+        public void CalibrationPose_ValidatesTheOriginAtPollTime()
+        {
+            var previousManager = BasisDeviceManagement.Instance;
+            float previousOffset = BasisLocalPlayspaceMover.VerticalOffset;
+            var go = new GameObject("calibration pose");
+            go.SetActive(false);
+            try
+            {
+                BasisDeviceManagement.Instance = go.AddComponent<BasisDeviceManagement>();
+                BasisDeviceManagement.Instance.CurrentMode = BasisConstants.OpenXRLoader;
+                var input = go.AddComponent<BasisInputXRSimulate>();
+                BasisLocalPlayspaceMover.VerticalOffset = 0f;
+                BasisLocalPlayspaceMover.VerticalOffset = -TrueEyeHeight - BasisInput.UnscaledVerticalLift();
+                Assert.IsFalse(input.HasUsableCalibrationPose, "an unpolled device must stay invalid under a lift");
+
+                input.ComputeUnscaledDeviceCoord(ref input.UnscaledDeviceCoord, Vector3.up * TrueEyeHeight);
+                Assert.AreEqual(0f, input.UnscaledDeviceCoord.position.y, 1e-5f);
+                BasisLocalPlayspaceMover.VerticalOffset = 0f;
+                Assert.IsTrue(input.HasUsableCalibrationPose, "a valid head shifted onto zero stays usable after a drag");
+
+                input.IgnoredParts = BasisDeviceIgnore.Pose;
+                Assert.IsFalse(input.HasUsableCalibrationPose);
+                input.IgnoredParts = BasisDeviceIgnore.None;
+                input.UnscaledDeviceCoord.rotation = default;
+                Assert.IsFalse(input.HasUsableCalibrationPose);
+                input.UnscaledDeviceCoord.rotation = new Quaternion(float.NaN, 0f, 0f, 1f);
+                Assert.IsFalse(input.HasUsableCalibrationPose);
+
+                input.UnscaledDeviceCoord.rotation = Quaternion.identity;
+                BasisLocalPlayspaceMover.VerticalOffset = 1f - BasisInput.UnscaledVerticalLift();
+                input.ComputeUnscaledDeviceCoord(ref input.UnscaledDeviceCoord, Vector3.zero);
+                Assert.IsFalse(input.HasUsableCalibrationPose, "a lift cannot rescue a missing poll");
+            }
+            finally
+            {
+                BasisLocalPlayspaceMover.VerticalOffset = previousOffset;
+                BasisDeviceManagement.Instance = previousManager;
+                Object.DestroyImmediate(go);
+            }
+        }
+
+        [Test]
+        public void TrackedFloor_AcceptsAValidFootShiftedOntoZero()
+        {
+            const float lift = -BasisCalibrationMath.FootMountAllowanceMeters;
+            var feet = new[]
+            {
+                new FloorTracker(BasisBoneTrackedRole.LeftFoot, Vector3.zero, true, lift),
+                new FloorTracker(BasisBoneTrackedRole.RightFoot, Vector3.right * 0.3f, true, lift),
+            };
+            var head = new Vector3(0.15f, TrueEyeHeight + lift, 0f);
+            Assert.IsTrue(BasisCalibrationMath.TryEstimateFloorFromTrackers(feet, head, out float floor));
+            Assert.AreEqual(lift, floor, 1e-5f);
+        }
+
+        [Test]
         public void TrackedFloor_OnlyUsesTheValidFootPair()
         {
             var head = Vector3.up * TrueEyeHeight;
@@ -282,6 +342,8 @@ namespace Basis.Tests.Calibration
             bool Estimate(params FloorTracker[] set) => BasisCalibrationMath.TryEstimateFloorFromTrackers(set, head, out _);
             Assert.IsTrue(BasisCalibrationMath.TryEstimateFloorFromTrackers(new[] { spare, left, lost, right }, head, out float floor));
             Assert.AreEqual(left.Position.y - BasisCalibrationMath.FootMountAllowanceMeters, floor, 1e-5f);
+            Assert.IsFalse(BasisCalibrationMath.TryEstimateFloorFromTrackers(null, head, out _));
+            Assert.IsFalse(BasisCalibrationMath.TryEstimateFloorFromTrackers(new[] { left, right }, new Vector3(float.NaN, TrueEyeHeight, 0f), out _));
             Assert.IsFalse(Estimate());
             Assert.IsFalse(Estimate(left));
             Assert.IsFalse(Estimate(left, spare, lost), "a stale right foot and a lower spare cannot substitute for a live right foot");
@@ -292,6 +354,9 @@ namespace Basis.Tests.Calibration
                 new FloorTracker(BasisBoneTrackedRole.Chest, right.Position, true)), "similar heights do not identify feet");
             Assert.IsFalse(Estimate(left, new FloorTracker(BasisBoneTrackedRole.RightFoot, new Vector3(0.15f, 0.5f, 0f), true)));
             Assert.IsFalse(Estimate(left, new FloorTracker(BasisBoneTrackedRole.RightFoot, new Vector3(0.15f, 0.1f, 2f), true)));
+            Assert.IsFalse(Estimate(left, new FloorTracker(right.Role, left.Position + Vector3.right * 0.03f, true)), "feet too close");
+            Assert.IsFalse(Estimate(new FloorTracker(left.Role, new Vector3(-0.5f, 0.1f, 0f), true),
+                new FloorTracker(right.Role, new Vector3(0.5f, 0.1f, 0f), true)), "feet too far apart despite each being in reach");
             Assert.IsFalse(Estimate(new FloorTracker(left.Role, left.Position - Vector3.up * 2f, true),
                 new FloorTracker(right.Role, right.Position - Vector3.up * 2f, true)), "implausible eye height");
         }
