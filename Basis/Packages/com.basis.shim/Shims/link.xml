@@ -404,6 +404,7 @@
          being stripped out of the player while the types survived. Preserve the module wholesale
          rather than enumerating types, which is what drifted out of sync with the allowlist. -->
     <assembly fullname="UnityEngine.AnimationModule" preserve="all"/>
+    <assembly fullname="UnityEngine.MathematicsModule" preserve="all"/>
     <assembly fullname="UnityEngine.AIModule">
         <type fullname="UnityEngine.AI.NavMesh" preserve="all"/>
         <type fullname="UnityEngine.AI.NavMeshAgent" preserve="all"/>

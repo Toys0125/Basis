@@ -311,7 +311,7 @@ namespace Cilbox
 
 		public void DereferenceLoadNativeHandle( Cilbox box, object overwrite )
 		{
-			box.metadatas[u].nativeField.SetValue(o, overwrite);
+			box.metadatas[u].SetNativeField(o, overwrite);
 		}
 
 		public static StackElement CreateAddressReference( Array array, uint index )

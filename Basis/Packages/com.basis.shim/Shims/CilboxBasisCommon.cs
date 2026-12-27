@@ -1154,7 +1154,7 @@ namespace Cilbox
 			{
 				return Beyond(CilboxItems.TypePrefix + sType, true);
 			}
-			if (commonWhiteListType.Contains(sType)) return true;
+			if (commonWhiteListType.Contains(sType) || CilboxJobMath.IsMathematics(sType)) return true;
 			if (ExtraWhiteListType.Contains(sType)) return true;
 			foreach (var allowedType in commonWhiteListType)
 			{
@@ -1174,6 +1174,8 @@ namespace Cilbox
 			string fullField = sType + "." + sFieldName;
 			if (sType == typeof(Basis.Scripts.Networking.BasisNetworkConnection).FullName) return Beyond(CilboxItems.FieldPrefix + fullField, true);
 			if (sType == typeof(Basis.BasisUI.BasisSettingsDefaults).FullName && sFieldName == nameof(Basis.BasisUI.BasisSettingsDefaults.AllowUntrustedScriptPermissions)) return Beyond(CilboxItems.FieldPrefix + fullField, true);
+			if (CilboxJobMath.IsMathematics(sType))
+				return CilboxJobMath.IsField(sFieldName) || Beyond(CilboxItems.FieldPrefix + fullField, true);
 			if (commonWhiteListFields.Contains(fullField)) return true;
 			if (ExtraWhiteListFields.Contains(fullField)) return true;
 			foreach (var allowedField in commonWhiteListFields)
@@ -1187,6 +1189,8 @@ namespace Cilbox
 			if (CilboxPackageAccess.AllowsField(sType, sFieldName, CilboxPackageAccess.KindOf(this))) return true;
 			return Beyond(CilboxItems.FieldPrefix + fullField, false);
 		}
+
+		public override bool CheckJobMathMember(MemberInfo member) => CilboxJobMath.Allowed(member);
 
 		public override bool CheckMethodAllowed(out MethodInfo mi, Type declaringType, string name, SerializedTypeDescriptor[] parametersIn, SerializedTypeDescriptor[] genericArgumentsIn, string fullSignature)
 		{
@@ -1204,6 +1208,8 @@ namespace Cilbox
 			if (declaringType != null)
 			{
 				MethodBase target = PublicTarget(declaringType, name, parametersIn, genericArgumentsIn, fullSignature, out bool hidden);
+				if (CilboxJobMath.IsMathematics(declaringType.FullName) && !CilboxJobMath.Allowed(target))
+					return Beyond(MethodItem(declaringType, name), true);
 				if (hidden || (!declaringType.IsVisible && !CompilerHelper(declaringType)))
 				{
 					return Beyond(MethodItem(declaringType, name), true);

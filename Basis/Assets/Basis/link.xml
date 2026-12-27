@@ -168,6 +168,7 @@
     <assembly fullname="Unity.XR.OpenXR.TestTooling" preserve="all" />
     <assembly fullname="UnityEngine.AnimationModule" preserve="all" />
     <assembly fullname="UnityEngine.CoreModule" preserve="all" />
+    <assembly fullname="UnityEngine.MathematicsModule" preserve="all" />
     <assembly fullname="UnityEngine.SpatialTracking" preserve="all" />
     <assembly fullname="UnityEngine.UI" preserve="all" />
     <assembly fullname="UnityEngine.XR.LegacyInputHelpers" preserve="all" />

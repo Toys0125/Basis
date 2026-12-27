@@ -526,6 +526,11 @@ spiperf.Begin();
 								}
 								callpar[numFields-ik-1] = o;
 							}
+							if (worker != null && (st.DeclaringType == typeof(string) || JobData.IsCollection(st.DeclaringType)))
+							{
+								object receiver = st.IsStatic || st.IsConstructor ? null : stackBuffer[sp].AsObject();
+								JobManagedCalls.BeforeCall(worker.Budget, st, receiver, callpar);
+							}
 							if( st.IsConstructor )
 							{
 								ConstructorInfo ctor = (ConstructorInfo)st;
@@ -1208,7 +1213,7 @@ spiperf.Begin();
 							break;
 						}
 
-						ldfldMeta.nativeField.SetValue( opths, se.CoerceToObject( ldfldMeta.nativeType ) );
+						ldfldMeta.SetNativeField( opths, se.CoerceToObject( ldfldMeta.nativeType ) );
 						break;
 					}
 					case 0x46: case 0x47: case 0x48: case 0x49: case 0x4a: // ldind
@@ -1344,7 +1349,10 @@ spiperf.Begin();
 						}
 						if( ldsam.isFieldWhiteListed && ldsam.nativeField != null )
 						{
-							stackBuffer[++sp] = StackElement.CreateNativeHandleReference( null, bc );
+							if (ldsam.nativeField.IsInitOnly)
+								stackBuffer[++sp].Load(ldsam.nativeField.GetValue(null));
+							else
+								stackBuffer[++sp] = StackElement.CreateNativeHandleReference( null, bc );
 						}
 						else
 						{
@@ -1364,7 +1372,7 @@ spiperf.Begin();
 						}
 						if( stsm.isFieldWhiteListed && stsm.nativeField != null )
 						{
-							stsm.nativeField.SetValue( null, obj );
+							stsm.SetNativeField( null, obj );
 						}
 						else
 						{
@@ -2259,6 +2267,14 @@ spiperf.End();
 
 		public bool fieldIsStatic;
 
+		// Mono reflection can write readonly statics. Exposing constants such
+		// as quaternion.identity must never give a script a shared writer.
+		internal void SetNativeField(object target, object value)
+		{
+			if (fieldIsStatic && nativeField.IsInitOnly) throw new FieldAccessException(nativeField.Name);
+			nativeField.SetValue(target, value);
+		}
+
 		public Type nativeType; // Used for types.
 		public bool nativeTypeIsStackType;
 		public bool nativeTypeIsCilboxProxy;
@@ -2345,6 +2361,8 @@ spiperf.End();
 		}
 
 		abstract public bool CheckMethodAllowed( out MethodInfo mi, Type declaringType, String name, SerializedTypeDescriptor [] parametersIn, SerializedTypeDescriptor [] genericArgumentsIn, String fullSignature );
+		// Extra pure value operations reviewed by the host after ordinary resolution.
+		public virtual bool CheckJobMathMember(MemberInfo member) => false;
 		abstract public bool CheckTypeAllowed( Type t ); //String sType );
 		abstract public bool CheckFieldAllowed( Type t, String sFieldName );
 		abstract public bool GetTypeOverride( String sType, out Type t );

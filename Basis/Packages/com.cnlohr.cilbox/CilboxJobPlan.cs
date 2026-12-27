@@ -102,6 +102,7 @@ namespace Cilbox
 			byte[] code = snapshot.byteCode;
 			var starts = new bool[code.Length];
 			var branches = new List<int>();
+			bool readsAddress = false, writesNativeField = false;
 			int pc = 0;
 			while (pc < code.Length)
 			{
@@ -136,8 +137,9 @@ namespace Cilbox
 
 					// Struct reads and nullable accessors only need a value. Never let a
 					// pointer to a pooled frame escape into a capture or another frame.
-					// Only initobj consumes a writable address, immediately and locally.
-					if ((id == 0x0f || id == 0x12) && !(pc + 1 < code.Length && code[pc] == 0xfe && code[pc + 1] == 0x15))
+					// Only initobj or a verified in-place constructor can consume a local address.
+					if ((id == 0x0f || id == 0x12) && !(pc + 1 < code.Length && code[pc] == 0xfe && code[pc + 1] == 0x15) &&
+						!(id == 0x12 && InitializesLocal(code, pc, method.typeLocals[index])))
 						code[start] = (byte)(id - 1);
 					continue;
 				}
@@ -152,7 +154,30 @@ namespace Cilbox
 				var token = Metadata[BitConverter.ToInt32(code, operand)];
 				switch (id)
 				{
-					case 0x28: case 0x73: case 0xfe06: // call, newobj, ldftn
+					case 0x72: // ldstr
+						if (token.type != MetaTokenType.mtString) throw new JobRejected();
+						break;
+					case 0x7e: // ldsfld: only immutable, explicitly approved constants
+						if (token.type != MetaTokenType.mtField || !token.isValid || !token.fieldIsStatic ||
+							token.nativeField == null || !token.nativeField.IsInitOnly ||
+							!(token.nativeField.DeclaringType == typeof(string) && token.Name == nameof(string.Empty)) &&
+							!Box.CheckJobMathMember(token.nativeField)) throw new JobRejected();
+						break;
+					case 0x8f: case 0x7c: // ldelema, ldflda
+						// A readonly struct member access uses an address in IL. Load a
+						// checked copy instead, so a worker never gets an array/field pointer.
+						// An instance method may load its arguments between this
+						// instruction and the call. Do not allow a field store through
+						// such a temporary (it would update a discarded copy).
+						readsAddress = true;
+						if (id == 0x8f)
+						{
+							code[start] = 0xa3;
+							goto case 0xa3;
+						}
+						code[start] = 0x7b;
+						goto case 0x7b;
+					case 0x28: case 0x6f: case 0x73: case 0xfe06: // call, callvirt, newobj, ldftn
 						CheckCall(token, id, loop);
 						break;
 					case 0x7b: case 0x7d: // ldfld, stfld
@@ -160,7 +185,9 @@ namespace Cilbox
 							(loop && id == 0x7d)) throw new JobRejected();
 						if (token.nativeField != null)
 						{
-							if (!JobData.IsData(token.nativeField.DeclaringType) || token.nativeField.IsStatic) throw new JobRejected();
+							if (!token.nativeField.DeclaringType.IsValueType || !JobData.IsData(token.nativeField.DeclaringType) ||
+								token.nativeField.IsStatic) throw new JobRejected();
+							if (id == 0x7d) writesNativeField = true;
 						}
 						else CheckClass(Classes[token.interpretiveFieldClass], true);
 						break;
@@ -172,10 +199,35 @@ namespace Cilbox
 					default: throw new JobRejected();
 				}
 			}
+			if (readsAddress && writesNativeField) throw new JobRejected();
 			foreach (int target in branches)
 				if ((uint)target >= starts.Length || !starts[target]) throw new JobRejected();
 			visiting.Remove(method);
 			verified.Add(method);
+		}
+
+		// Roslyn can emit ldloca, argument loads, call .ctor instead of newobj.
+		// Require a straight-line expression above the address. No branches,
+		// stores, dup or other calls can observe it before the constructor.
+		private bool InitializesLocal(byte[] code, int pc, Type local)
+		{
+			int depth = 0;
+			while (pc < code.Length)
+			{
+				var op = Op.ReadOpCode(code, ref pc);
+				int id = (ushort)op.Value;
+				if ((id >= 2 && id <= 9) || id == 0x0e || id == 0x11 || (id >= 0x15 && id <= 0x23)) depth++;
+				else if (id >= 0x58 && id <= 0x64 && depth >= 2) depth--;
+				else if (id == 0x28)
+				{
+					var token = Metadata[BitConverter.ToInt32(code, pc)];
+					return token.nativeMethod is ConstructorInfo ctor && ctor.DeclaringType == local &&
+						token.nativeParameterTypes.Length == depth && Box.CheckJobMathMember(ctor);
+				}
+				else if (depth == 0 || (id != 0x7b && (id < 0x65 || id > 0x6e))) return false;
+				pc += Op.OperandLength[(int)op.OperandType];
+			}
+			return false;
 		}
 
 		private void CheckCall(CilMetadataTokenInfo token, int id, bool loop)
@@ -183,6 +235,7 @@ namespace Cilbox
 			if (token.type != MetaTokenType.mtMethod || !token.isValid || token.shim != null) throw new JobRejected();
 			if (!token.isNative)
 			{
+				if (id == 0x6f) throw new JobRejected();
 				CilboxMethod next = Classes[token.interpretiveMethodClass].methods[token.interpretiveMethod];
 				if (id == 0xfe06)
 				{
@@ -195,9 +248,18 @@ namespace Cilbox
 			}
 
 			MethodBase native = token.nativeMethod;
-			if (id == 0xfe06) throw new JobRejected();
+			if (id == 0xfe06 || !native.IsPublic && native != CilboxUsage.ParallelForMethod) throw new JobRejected();
 			if (native == CilboxUsage.ParallelForMethod && !loop && id == 0x28) return;
 			Type type = native.DeclaringType;
+			// C# emits callvirt even for non-virtual members of a reference type.
+			// Only accept concrete BCL members on sealed strings or snapshotted containers.
+			if (type == typeof(string) || JobData.IsCollection(type))
+			{
+				if (!JobManagedCalls.Allowed(native, token.nativeParameterTypes, id, loop)) throw new JobRejected();
+				return;
+			}
+			if (id == 0x6f) throw new JobRejected();
+			if (Box.CheckJobMathMember(native)) return;
 			if (type == typeof(CilboxPlatform) && native.Name == nameof(CilboxPlatform.ProxyForGeneratingActions) &&
 				id == 0x73 && !loop && native.GetGenericArguments()[0] == typeof(Action<int>)) return;
 			if (type == typeof(object) && native.IsConstructor && id == 0x28) return;
@@ -205,10 +267,10 @@ namespace Cilbox
 				(native.IsConstructor || native.Name == "get_HasValue" || native.Name == "get_Value" ||
 				native.Name == "GetValueOrDefault")) return;
 			if ((type == typeof(Math) || type == typeof(MathF) || type == typeof(decimal)) &&
-				native.IsStatic && native is MethodInfo info && !info.ReturnType.IsArray && JobData.IsData(info.ReturnType))
+				native.IsStatic && native is MethodInfo info && info.ReturnType.IsValueType && JobData.IsData(info.ReturnType))
 			{
 				foreach (var parameter in token.nativeParameterTypes)
-					if (!JobData.IsData(parameter) || parameter.IsArray) throw new JobRejected();
+					if (!parameter.IsValueType || !JobData.IsData(parameter)) throw new JobRejected();
 				return;
 			}
 			throw new JobRejected();

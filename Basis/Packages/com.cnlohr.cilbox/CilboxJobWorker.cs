@@ -77,12 +77,16 @@ namespace Cilbox
 		{
 			if (array is StackElement[]) throw new JobRejected();
 			if (!iteration.HasValue || (!write && index == iteration.Value)) return;
-			if (write && (index != iteration.Value || JobData.NeedsCopy(array.GetType().GetElementType())))
-				throw new JobRejected();
+			if (write && index != iteration.Value) throw new JobRejected();
 
 			// The first non-local read or write establishes the mode for this array.
 			// Use array identity so aliases passed through helpers cannot race a writer.
-			if (writes.GetOrAdd(array, write) != write) throw new JobRejected();
+			if (!writes.TryGetValue(array, out bool mode))
+			{
+				if (write && !JobData.CanWriteElement(array.GetType().GetElementType())) throw new JobRejected();
+				mode = writes.GetOrAdd(array, write);
+			}
+			if (mode != write) throw new JobRejected();
 		}
 
 		internal static ParallelLoopResult For(int fromInclusive, int toExclusive, Action<int> body)
@@ -98,9 +102,9 @@ namespace Cilbox
 			if (parent == null)
 			{
 				budget.Plan.Verify(target.meth, new[] { typeof(int), typeof(void) }, true);
+				budget.Start(box.interpreterAccountingDropDead);
 				snapshot = new JobData(budget);
 				receiver = snapshot.Copy(receiver);
-				budget.Start(box.interpreterAccountingDropDead);
 			}
 			else if (!budget.Plan.Bodies.Contains(target.meth)) throw new JobRejected();
 

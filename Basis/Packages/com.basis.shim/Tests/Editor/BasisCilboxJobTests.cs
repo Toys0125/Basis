@@ -1,10 +1,12 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using Cilbox;
 using NUnit.Framework;
 using UnityEngine;
+using Unity.Mathematics;
 
 namespace Basis.Tests.Sync
 {
@@ -109,6 +111,78 @@ namespace Basis.Tests.Sync
             public CilboxJob<int> NullableValue(int? value) => CilboxJobs.Schedule(Unwrap, value);
             private static int Unwrap(int? value) => value.GetValueOrDefault(10);
 
+            public CilboxJob<Vector3[]> TransformPoints(Vector3[] points, Quaternion rotation) =>
+                CilboxJobs.Schedule(Transform, points, rotation);
+
+            private static Vector3[] Transform(Vector3[] points, Quaternion rotation)
+            {
+                var matrix = Matrix4x4.TRS(Vector3.one, rotation, Vector3.one);
+                var result = new Vector3[points.Length];
+                Parallel.For(0, points.Length, i =>
+                    result[i] = matrix.MultiplyPoint3x4(points[i].normalized * Mathf.Abs(points[i].x)));
+                return result;
+            }
+
+            public CilboxJob<Vector3> LocalVector(float x) => CilboxJobs.Schedule(Build, x);
+            private static Vector3 Build(float x)
+            {
+                var value = new Vector3(x, 2f, 3f);
+                return value * value.sqrMagnitude + Vector3.one;
+            }
+
+            public CilboxJob<Color32> Tint(Color32 color) =>
+                CilboxJobs.Schedule(c => (Color32)Color.Lerp(c, Color.black, 0.5f), color);
+
+            public CilboxJob<float3> Rotate(float3 point) => CilboxJobs.Schedule(RotatePoint, point);
+            private static float3 RotatePoint(float3 point) =>
+                math.mul(quaternion.identity, math.normalize(point) + new float3(2, 3, 4)).zyx;
+
+            public CilboxJob<Vector3[]> ListPoints(List<Vector3> points) => CilboxJobs.Schedule(Move, points);
+            private static Vector3[] Move(List<Vector3> points)
+            {
+                var matrix = Matrix4x4.Translate(Vector3.one);
+                var output = points.ToArray();
+                Parallel.For(0, output.Length, i => output[i] = matrix.MultiplyPoint3x4(points[i]));
+                return output;
+            }
+
+            public CilboxJob<string[]> Labels(List<string> names) => CilboxJobs.Schedule(Format, names);
+            private static string[] Format(List<string> names)
+            {
+                var output = new string[names.Count];
+                Parallel.For(0, output.Length, i => output[i] = string.IsNullOrEmpty(names[i]) ?
+                    string.Empty : "id-" + names[i].Substring(1));
+                return output;
+            }
+
+            public CilboxJob<Dictionary<string, List<int>>> Groups(Dictionary<string, List<int>> source) =>
+                CilboxJobs.Schedule(UpdateGroups, source);
+            private static Dictionary<string, List<int>> UpdateGroups(Dictionary<string, List<int>> source)
+            {
+                if (source.ContainsKey("a")) source["a"].Add(7);
+                var result = new Dictionary<string, List<int>>();
+                result.Add("first", source["a"]);
+                result["second"] = source["b"];
+                return result;
+            }
+
+            public CilboxJob<int> CollectionObject(List<GameObject> objects) => CilboxJobs.Schedule(x => x.Count, objects);
+            public CilboxJob<int> SharedList(List<int> values) => CilboxJobs.Schedule(Mutate, values);
+            private static int Mutate(List<int> values)
+            {
+                Parallel.For(0, values.Count, i => values[i] = i);
+                return values.Count;
+            }
+            public CilboxJob<int> TextScore(string text) => CilboxJobs.Schedule(Score, text);
+            private static int Score(string text) => text == "xy" ? text.Length + text[1] : 0;
+            public CilboxJob<int> HugeList(int capacity) => CilboxJobs.Schedule(n => new List<int>(n).Count, capacity);
+            public CilboxJob<int> HugeString(string text) => CilboxJobs.Schedule(Grow, text);
+            private static int Grow(string text)
+            {
+                for (int i = 0; i < 20; i++) text = text + text;
+                return text.Length;
+            }
+
             public enum Direction { Left, Right }
             public CilboxJob<int> EnumValue() => CilboxJobs.Schedule(ToNumber, Direction.Right);
             private static int ToNumber(Direction value) => (int)value;
@@ -202,6 +276,120 @@ namespace Basis.Tests.Sync
             var direction = (CilboxJob<int>)Call("EnumValue");
             Complete(direction);
             Assert.AreEqual(1, direction.Result);
+        }
+
+        [Test]
+        public void EngineValuesAndStructArrayReadsWorkInParallel()
+        {
+            var points = new[] { new Vector3(2, 0, 0), new Vector3(-3, 0, 0) };
+            var job = (CilboxJob<Vector3[]>)Call("TransformPoints", points, Quaternion.identity);
+            Complete(job);
+            Assert.AreEqual(JobStatus.Succeeded, job.Status, job.Reason.ToString());
+            CollectionAssert.AreEqual(new[] { new Vector3(3, 1, 1), new Vector3(-2, 1, 1) }, job.Result);
+            var color = (CilboxJob<Color32>)Call("Tint", new Color32(200, 100, 50, 255));
+            Complete(color);
+            Assert.AreEqual(JobStatus.Succeeded, color.Status, color.Reason.ToString());
+            Assert.AreEqual(new Color32(100, 50, 25, 255), color.Result);
+        }
+
+        [Test]
+        public void ConstructorCanInitializeLocalVector()
+        {
+            var job = (CilboxJob<Vector3>)Call("LocalVector", 4f);
+            Complete(job);
+            Assert.AreEqual(JobStatus.Succeeded, job.Status, job.Reason.ToString());
+            Assert.AreEqual(new Vector3(117, 59, 88), job.Result);
+        }
+
+        [Test]
+        public void MathematicsAllowsPureOperationsAndBlocksUncheckedAccess()
+        {
+            var job = (CilboxJob<float3>)Call("Rotate", new float3(2, 0, 0));
+            Complete(job);
+            Assert.AreEqual(JobStatus.Succeeded, job.Status, job.Reason.ToString());
+            Assert.AreEqual(new float3(4, 3, 3), job.Result);
+            Assert.IsFalse(box.CheckMethodAllowed(out _, typeof(float3), "get_Item",
+                new[] { SerializedTypeDescriptorBuilder.FromNativeType(typeof(int)) }, Array.Empty<SerializedTypeDescriptor>(), null));
+            foreach (var method in typeof(Vector3).GetMethods())
+                if (method.Name == "SmoothDamp") Assert.IsFalse(box.CheckJobMathMember(method));
+        }
+
+        [Test]
+        public void ReadonlyMathConstantsCannotBeWrittenThroughNativeHandles()
+        {
+            int index = Array.FindIndex(box.metadatas, t => t?.nativeField?.DeclaringType == typeof(quaternion)
+                && t.nativeField.Name == nameof(quaternion.identity));
+            Assert.GreaterOrEqual(index, 0);
+            var handle = StackElement.CreateNativeHandleReference(null, (uint)index);
+            Assert.Throws<FieldAccessException>(() => handle.DereferenceLoadNativeHandle(box, quaternion.identity));
+        }
+
+        [Test]
+        public void ListOfVectorsIsCopiedBeforeParallelReads()
+        {
+            var input = new List<Vector3> { Vector3.left, Vector3.right };
+            var job = (CilboxJob<Vector3[]>)Call("ListPoints", input);
+            input.Clear();
+            Complete(job);
+            Assert.AreEqual(JobStatus.Succeeded, job.Status, job.Reason.ToString());
+            CollectionAssert.AreEqual(new[] { new Vector3(0, 1, 1), new Vector3(2, 1, 1) }, job.Result);
+        }
+
+        [Test]
+        public void ParallelLabelsReadASnapshotAndWriteImmutableStrings()
+        {
+            var input = new List<string> { "A12", null, "B34" };
+            var job = (CilboxJob<string[]>)Call("Labels", input);
+            input.Clear();
+            Complete(job);
+            Assert.AreEqual(JobStatus.Succeeded, job.Status, job.Reason.ToString());
+            CollectionAssert.AreEqual(new[] { "id-12", "", "id-34" }, job.Result);
+        }
+
+        [Test]
+        public void StringEqualityAndIndexingAreOrdinal()
+        {
+            var job = (CilboxJob<int>)Call("TextScore", new string(new[] { 'x', 'y' }));
+            Complete(job);
+            Assert.AreEqual(JobStatus.Succeeded, job.Status, job.Reason.ToString());
+            Assert.AreEqual(123, job.Result);
+        }
+
+        [Test]
+        public void NestedCollectionsPreserveAliasesWithoutSharingWithCaller()
+        {
+            var list = new List<int> { 1 };
+            var groups = new Dictionary<string, List<int>> { ["a"] = list, ["b"] = list };
+            var job = (CilboxJob<Dictionary<string, List<int>>>)Call("Groups", groups);
+            list[0] = 3;
+            Complete(job);
+            Assert.AreEqual(JobStatus.Succeeded, job.Status, job.Reason.ToString());
+            CollectionAssert.AreEqual(new[] { 1, 7 }, job.Result["first"]);
+            Assert.AreSame(job.Result["first"], job.Result["second"]);
+            CollectionAssert.AreEqual(new[] { 3 }, list);
+        }
+
+        private sealed class CustomList : List<string> { }
+
+        [Test]
+        public void RejectsCustomContainersComparersObjectsAndParallelMutations()
+        {
+            var custom = new Dictionary<string, List<int>>(StringComparer.OrdinalIgnoreCase);
+            Assert.AreEqual(JobFailure.UnsafeCode, ((CilboxJob<Dictionary<string, List<int>>>)Call("Groups", custom)).Reason);
+            Assert.AreEqual(JobFailure.UnsafeCode, ((CilboxJob<string[]>)Call("Labels", new CustomList())).Reason);
+            Assert.AreEqual(JobFailure.UnsafeCode, ((CilboxJob<int>)Call("CollectionObject", new List<GameObject>())).Reason);
+            Assert.AreEqual(JobFailure.UnsafeCode, ((CilboxJob<int>)Call("SharedList", new List<int> { 1 })).Reason);
+        }
+
+        [Test]
+        public void ChargesManagedAllocationsBeforeCallingTheRuntime()
+        {
+            var list = (CilboxJob<int>)Call("HugeList", int.MaxValue);
+            Complete(list);
+            Assert.AreEqual(JobFailure.BudgetExceeded, list.Reason);
+            var text = (CilboxJob<int>)Call("HugeString", new string('a', 128));
+            Complete(text);
+            Assert.AreEqual(JobFailure.BudgetExceeded, text.Reason);
         }
 
         [Test]

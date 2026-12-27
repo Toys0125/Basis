@@ -40,9 +40,11 @@ namespace Cilbox
 				if (!ReferenceEquals(target.o, null)) throw new JobRejected();
 				var budget = job.Budget = new JobBudget(box);
 				budget.Plan.Verify(target.meth, callback.GetType().GetGenericArguments(), false);
+				budget.Start(box.interpreterAccountingDropDead);
 				var snapshot = new JobData(budget);
 				object receiver = snapshot.Copy(target.Receiver);
 				for (int i = 0; i < args.Length; i++) args[i] = snapshot.Copy(args[i]);
+				budget.Check();
 				CilboxMethod method = target.meth;
 				if (!ThreadPool.QueueUserWorkItem(_ => Run(job, method, receiver, args, resultType)))
 					throw new InvalidOperationException();
@@ -74,6 +76,7 @@ namespace Cilbox
 				}
 				if (value == null && resultType.IsValueType && Nullable.GetUnderlyingType(resultType) == null) throw new JobRejected();
 				job.Value = new JobData(budget).Copy(value);
+				budget.Check();
 			}
 			catch (Exception error)
 			{
