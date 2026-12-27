@@ -421,6 +421,8 @@
         <type fullname="System.Func`1" preserve="all" />
         <type fullname="System.Func`2" preserve="all" />
         <type fullname="System.Func`3" preserve="all" />
+        <type fullname="System.Func`4" preserve="all" />
+        <type fullname="System.Func`5" preserve="all" />
         <type fullname="System.Globalization.CompareOptions" preserve="all" />
         <type fullname="System.Globalization.CultureInfo" preserve="all" />
         <type fullname="System.Globalization.DateTimeStyles" preserve="all" />
@@ -457,6 +459,8 @@
         <type fullname="System.Text.Encoding" preserve="all" />
         <type fullname="System.Text.NormalizationForm" preserve="all" />
         <type fullname="System.Text.StringBuilder" preserve="all" />
+        <type fullname="System.Threading.Tasks.Parallel" preserve="all" />
+        <type fullname="System.Threading.Tasks.ParallelLoopResult" preserve="all" />
         <type fullname="System.TimeSpan" preserve="all" />
         <type fullname="System.TimeZoneInfo" preserve="all" />
         <type fullname="System.Tuple" preserve="all" />

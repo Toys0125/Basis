@@ -44,8 +44,13 @@ namespace Cilbox
 {
     public abstract class CilboxShim : MonoBehaviour {}
 
+#if UNITY_6000_7_OR_NEWER
+	[Unity.Scripting.LifecycleManagement.NoAutoStaticsCleanup]
+#endif
 	public class CilboxUsage
 	{
+		public static readonly MethodInfo ParallelForMethod =
+			((Func<int, int, Action<int>, System.Threading.Tasks.ParallelLoopResult>)JobWorker.For).Method;
 		private Cilbox box;
 		public CilboxUsage( Cilbox b ) { box = b; }
 
@@ -80,8 +85,9 @@ namespace Cilbox
 				return mi;
 			}
 
-			Type[] parameters = DescriptorsToArrayOfNativeTypes( parametersIn );
-			Type[] genericArguments = DescriptorsToArrayOfNativeTypes( genericArgumentsIn );
+			bool job = declaringType == typeof(CilboxJobs);
+			Type[] parameters = DescriptorsToArrayOfNativeTypes( parametersIn, job );
+			Type[] genericArguments = DescriptorsToArrayOfNativeTypes( genericArgumentsIn, job );
 
 			MethodBase m = InternalGetNativeMethodFromTypeAndNameNoSecurity( declaringType, name, parameters, genericArguments, fullSignature );
 
@@ -372,7 +378,7 @@ namespace Cilbox
 			String [] vTypeNameNoGenerics = typeName.Split( "`" );
 			typeName = ( vTypeNameNoGenerics.Length > 0 ) ? vTypeNameNoGenerics[0] : typeName;
 			*/
-			if (typeInfo.IsPointer || typeInfo.IsArray) t = typeInfo.GetElementType();
+			if (typeInfo.IsByRef || typeInfo.IsArray) return CheckTypeSecurityRecursive(typeInfo.GetElementType());
 			if( !CheckTypeSecurity( t ) ) return false;
 			foreach( Type tt in typeInfo.GenericTypeArguments )
 			{
@@ -404,6 +410,19 @@ namespace Cilbox
 			return false;
 		}
 
+		// Interpreted structs have no CLR type in the player. Only erase them at the
+		// job/delegate boundary. Job admission validates the original descriptors.
+		internal Type JobType( SerializedTypeDescriptor td )
+		{
+			if( td == null ) return null;
+			string name = td.typeName;
+			bool array = name.EndsWith("[]", StringComparison.Ordinal);
+			if( array ) name = name.Substring(0, name.Length - 2);
+			if( box.GetClass(name)?.definition?.isValueType == true )
+				return array ? typeof(object[]) : typeof(object);
+			return GetNativeTypeFromDescriptor(td);
+		}
+
 		public Type GetNativeTypeFromDescriptor( SerializedTypeDescriptor td )
 		{
 			if( td.HasUnderlyingType ) return GetNativeTypeFromDescriptor( td.underlyingType );
@@ -425,9 +444,10 @@ namespace Cilbox
 				// typeName = Namespace.Outer+Middle+Inner		genericName = Namespace.Outer`1+Middle`2+Inner`1
 				typeName = td.genericName;
 				ga = new Type[td.genericArgs.Length];
+				bool jobData = td.genericName == typeof(CilboxJob<>).FullName || td.genericName.StartsWith("System.Func`", StringComparison.Ordinal);
 				for( int i = 0; i < td.genericArgs.Length; i++ )
 				{
-					Type gt = GetNativeTypeFromDescriptor( td.genericArgs[i] );
+					Type gt = jobData ? JobType(td.genericArgs[i]) : GetNativeTypeFromDescriptor( td.genericArgs[i] );
 					if( gt == null ) return null;
 					ga[i] = gt;
 				}
@@ -456,7 +476,10 @@ namespace Cilbox
 			}
 
 			if( ga != null )
+			{
 				ret = ret.MakeGenericType(ga);
+				if( td.typeName.EndsWith('&') ) ret = ret.MakeByRefType();
+			}
 
 			if( !CheckTypeSecurity( ret ) ) return null;
 			return ret;
@@ -486,11 +509,11 @@ namespace Cilbox
 			}
 		}
 
-		public Type [] DescriptorsToArrayOfNativeTypes( SerializedTypeDescriptor [] descs )
+		public Type [] DescriptorsToArrayOfNativeTypes( SerializedTypeDescriptor [] descs, bool job = false )
 		{
 			Type [] ret = new Type[descs.Length];
 			for( int i = 0; i < descs.Length; i++ )
-				ret[i] = GetNativeTypeFromDescriptor( descs[i] );
+				ret[i] = job ? JobType(descs[i]) : GetNativeTypeFromDescriptor( descs[i] );
 			return ret;
 		}
 
@@ -641,7 +664,7 @@ namespace Cilbox
 	{
 		// This is called only when creating a new action, not when it's called.
 		// T is the delegate, not the arguments of the delegate.
-		static public object ProxyForGeneratingActions<T>( CilboxProxy proxy, object methodOrDelegate )
+		static public object ProxyForGeneratingActions<T>( object proxy, object methodOrDelegate )
 		{
 			if( methodOrDelegate is T existingTypedDelegate )
 			{
@@ -662,7 +685,11 @@ namespace Cilbox
 
 			CilboxPlatform.DelegateRepackage rp = new CilboxPlatform.DelegateRepackage();
 			rp.meth = method;
-			rp.o = proxy;
+			if( proxy != null && !(proxy is CilboxProxy) && !(proxy is CilboxHeapInstance) )
+				throw new ArgumentException("Expected an interpreted receiver.");
+			rp.o = proxy as CilboxProxy;
+			rp.closure = proxy as CilboxHeapInstance;
+			rp.owner = rp.closure == null ? rp.o : CilboxJobs.Current;
 
 			Type[] parameterTypes;
 			Type returnType = typeof(void);
@@ -708,17 +735,21 @@ namespace Cilbox
 		{
 			public CilboxMethod meth;
 			public CilboxProxy o;
+			internal CilboxHeapInstance closure;
+			internal CilboxProxy owner;
+			internal object Receiver => (object)closure ?? o;
+			private object Invoke(object[] args) => meth.InterpretReceiver(Receiver, args, owner);
 		    public void ActionCallback0( )                                         { FuncCallback0<object>(); }
 		    public void ActionCallback1<T0>( T0 o0 )                               { FuncCallback1<T0,object>( o0 ); }
 		    public void ActionCallback2<T0,T1>( T0 o0, T1 o1 )                     { FuncCallback2<T0,T1,object>( o0, o1 ); }
 		    public void ActionCallback3<T0,T1,T2>( T0 o0, T1 o1, T2 o2 )           { FuncCallback3<T0,T1,T2,object>( o0, o1, o2 ); }
 		    public void ActionCallback4<T0,T1,T2,T3>( T0 o0, T1 o1, T2 o2, T3 o3 ) { FuncCallback4<T0,T1,T2,T3,object>( o0, o1, o2, o3 ); }
 
-		    public TR FuncCallback0<TR>( )                                             { object[] oa = System.Array.Empty<object>(); return Coerce<TR>( meth.Interpret( o, oa ) ); }
-		    public TR FuncCallback1<T0,TR>( T0 o0 )                                    { object[] oa = new object[1]; oa[0] = o0; return Coerce<TR>( meth.Interpret( o, oa ) ); }
-		    public TR FuncCallback2<T0,T1,TR>( T0 o0, T1 o1 )                          { object[] oa = new object[2]; oa[0] = o0; oa[1] = o1; return Coerce<TR>( meth.Interpret( o, oa ) ); }
-		    public TR FuncCallback3<T0,T1,T2,TR>( T0 o0, T1 o1, T2 o2 )                { object[] oa = new object[3]; oa[0] = o0; oa[1] = o1; oa[2] = o2; return Coerce<TR>( meth.Interpret( o, oa ) ); }
-		    public TR FuncCallback4<T0,T1,T2,T3,TR>( T0 o0, T1 o1, T2 o2, T3 o3 )      { object[] oa = new object[4]; oa[0] = o0; oa[1] = o1; oa[2] = o2; oa[3] = o3; return Coerce<TR>( meth.Interpret( o, oa ) ); }
+		    public TR FuncCallback0<TR>( )                                             { object[] oa = System.Array.Empty<object>(); return Coerce<TR>( Invoke( oa ) ); }
+		    public TR FuncCallback1<T0,TR>( T0 o0 )                                    { object[] oa = new object[1]; oa[0] = o0; return Coerce<TR>( Invoke( oa ) ); }
+		    public TR FuncCallback2<T0,T1,TR>( T0 o0, T1 o1 )                          { object[] oa = new object[2]; oa[0] = o0; oa[1] = o1; return Coerce<TR>( Invoke( oa ) ); }
+		    public TR FuncCallback3<T0,T1,T2,TR>( T0 o0, T1 o1, T2 o2 )                { object[] oa = new object[3]; oa[0] = o0; oa[1] = o1; oa[2] = o2; return Coerce<TR>( Invoke( oa ) ); }
+		    public TR FuncCallback4<T0,T1,T2,T3,TR>( T0 o0, T1 o1, T2 o2, T3 o3 )      { object[] oa = new object[4]; oa[0] = o0; oa[1] = o1; oa[2] = o2; oa[3] = o3; return Coerce<TR>( Invoke( oa ) ); }
 
 			private static TR Coerce<TR>( object v )
 			{

@@ -28,10 +28,22 @@ namespace Cilbox
 
 		public bool disabled = false;
 
+		[SerializeField, Min(0)] private int maxProxyJobs = 2;
+		public int MaxProxyJobs => Math.Min(32, Math.Max(0, maxProxyJobs));
+		internal int jobCount;
+		internal int jobGeneration;
+
+		private void DetachJobs()
+		{
+			jobGeneration++;
+			box?.jobs?.Detach(this);
+		}
+
 		public void DisableProxy()
 		{
 			if( disabled ) return;
 			disabled = true;
+			DetachJobs();
 			enabled = false;
 		}
 
@@ -507,8 +519,16 @@ namespace Cilbox
 		void Update() { if( proxyWasSetup ) cls.InterpretMethod(this, ImportFunctionID.Update, null); }
 		void LateUpdate() { if( proxyWasSetup ) cls.InterpretMethod(this, ImportFunctionID.LateUpdate, null); }
 		void OnEnable() { if( proxyWasSetup ) cls.InterpretMethod(this, ImportFunctionID.OnEnable, null); }
-		void OnDisable() { if( proxyWasSetup ) cls.InterpretMethod(this, ImportFunctionID.OnDisable, null); }
-		void OnDestroy() { if( proxyWasSetup ) cls.InterpretMethod(this, ImportFunctionID.OnDestroy, null); }
+		void OnDisable()
+		{
+			try { if( proxyWasSetup ) cls.InterpretMethod(this, ImportFunctionID.OnDisable, null); }
+			finally { DetachJobs(); }
+		}
+		void OnDestroy()
+		{
+			try { if( proxyWasSetup ) cls.InterpretMethod(this, ImportFunctionID.OnDestroy, null); }
+			finally { DetachJobs(); }
+		}
 		void OnTriggerEnter(Collider c) { if (proxyWasSetup) cls.InterpretMethod(this, ImportFunctionID.OnTriggerEnter, new object[] { c }); }
 		void OnTriggerExit(Collider c) { if (proxyWasSetup) cls.InterpretMethod(this, ImportFunctionID.OnTriggerExit, new object[] { c }); }
 		void OnCollisionEnter(Collision c) { if (proxyWasSetup) cls.InterpretMethod(this, ImportFunctionID.OnCollisionEnter, new object[] { c }); }

@@ -8,7 +8,7 @@ using System.Collections.Specialized;
 using System.Collections;
 using System.Runtime.InteropServices;
 using System.Reflection;
-using System.Threading; // At runtime, only used for a lock (Monitor)
+using System.Threading;
 using System.Buffers;
 
 #if UNITY_EDITOR
@@ -66,6 +66,7 @@ namespace Cilbox
 		public bool isVoid;
 		public String[] signatureParameters;
 		public Type[]   typeParameters;
+		internal SerializedMethod signature;
 		public CilboxExceptionHandlingClause[] exceptionClauses;
 		public bool hasExceptionClauses = false;
 		public Dictionary<int, CilboxExceptionHandlingClause> handlerOffsetToClauseMap;
@@ -77,6 +78,7 @@ namespace Cilbox
 		public void Load( CilboxClass cclass, SerializedMethod sm )
 		{
 			parentClass = cclass;
+			signature = sm;
 			methodName = sm.methodName;
 			byteCode = sm.body;
 			MaxStackSize = sm.maxStack;
@@ -152,7 +154,9 @@ namespace Cilbox
 
 		}
 
-		public object Interpret( CilboxProxy ths, object [] parametersIn )
+		public object Interpret( CilboxProxy ths, object [] parametersIn ) => InterpretReceiver( ths, parametersIn, ths );
+
+		internal object InterpretReceiver( object receiver, object[] parametersIn, CilboxProxy ths )
 		{
 			if( ths != null && ths.disabled ) return null;
 
@@ -174,21 +178,22 @@ namespace Cilbox
 			}
 			else
 			{
-				paramStackArray[0].Load( ths );
+				paramStackArray[0].Load( receiver );
 				for( int p = 0; p < plen; p++ )
 					paramStackArray[p+1].Load( parametersIn[p] );
 				plen++;
 			}
 
-			object ret = null;
-			if( !parentClass.box.InterpreterEntry(this) ) return null;
+			CilboxProxy previous = CilboxJobs.Current;
+			bool entered = false;
 			try
 			{
-				ret = InterpretInner( stackBuffer, parameters ).AsObject();
+				if( !(entered = parentClass.box.InterpreterEntry(this)) ) return null;
+				CilboxJobs.Current = ths;
+				return InterpretInner( stackBuffer, parameters ).AsObject();
 			}
-			catch( Exception e )
+			catch( Exception e ) when( entered )
 			{
-				parentClass.box.InterpreterExit();
 				if( ths != null ) ths.DisableProxy();
 				else parentClass.box.DisableWithReason(e.ToString());
 				if( e is CilboxUnhandledInterpretedException uhe && uhe.Throwee is System.Exception te ) throw te;
@@ -196,24 +201,55 @@ namespace Cilbox
 			}
 			finally
 			{
+				CilboxJobs.Current = previous;
+				if( entered ) parentClass.box.InterpreterExit();
 				s_stackElementPool.Return(paramStackArray, true);
 			}
-			parentClass.box.InterpreterExit();
-
-			return ret;
 		}
 
-		private StackElement InterpretInner( ArraySegment<StackElement> stackBufferIn, ArraySegment<StackElement> parametersIn )
+		// The Basis profiler can replace live methods with instrumented trampolines.
+		// Keep the body we verified stable until all partitions have finished.
+		internal CilboxMethod WorkerCopy()
+		{
+			var copy = (CilboxMethod)MemberwiseClone();
+			copy.byteCode = (byte[])byteCode.Clone();
+			return copy;
+		}
+
+		// Worker entries never touch the proxy, frame accounting or Unity failure path.
+		internal object InterpretWorker(JobWorker worker, object receiver, object[] args)
+		{
+			int count = (args?.Length ?? 1) + (isStatic ? 0 : 1);
+			int capacity = worker.Budget.Plan.StackSize;
+			StackElement[] buffer = s_stackElementPool.Rent(count + capacity);
+			try
+			{
+				int offset = 0;
+				if (!isStatic) buffer[offset++].LoadObject(receiver);
+				if (args == null) buffer[offset].LoadInt(worker.Index);
+				else for (int i = 0; i < args.Length; i++) buffer[offset + i].Load(args[i]);
+				var result = InterpretInner(new ArraySegment<StackElement>(buffer, count, capacity),
+					new ArraySegment<StackElement>(buffer, 0, count), worker);
+				if (result.type > StackType.Object) throw new JobRejected();
+				return isVoid ? null : result.AsObject();
+			}
+			finally { s_stackElementPool.Return(buffer, true); }
+		}
+
+		private StackElement InterpretInner( ArraySegment<StackElement> stackBufferIn, ArraySegment<StackElement> parametersIn, JobWorker worker = null )
 		{
 			Span<StackElement> stackBuffer = stackBufferIn.AsSpan();
 			Span<StackElement> parameters = parametersIn.AsSpan();
 			Stack<int> handlerClauseStack = null; // don't allocate unless necessary
 
 #if UNITY_EDITOR
-			perfMarkerInterpret.Begin();
+			if( worker == null ) perfMarkerInterpret.Begin();
 #endif
 
 			Cilbox box = parentClass.box;
+			var metadata = worker == null ? box.metadatas : worker.Budget.Plan.Metadata;
+			var classes = worker == null ? box.classesList : worker.Budget.Plan.Classes;
+			ref long instructions = ref (worker == null ? ref box.interpreterInstructionsCount : ref worker.Instructions);
 
 			int localVarsHead = MaxStackSize;
 			int stackContinues = localVarsHead + methodLocals.Length;
@@ -239,18 +275,15 @@ namespace Cilbox
 			{
 				do
 				{
-					// While this is not threadsafe, that's OK.  This is more for broad strokes.
-					// We don't have to worry about critical pieces going in/out of a race condition
-					// for instance, interpreterAccountingLastStart can't go wonky on us.
-					//
-					// If you use Interlocked.Add() it slows the whole emulator down by about 40%!
-					long steps = ++box.interpreterInstructionsCount;
+					// Each partition counts locally. Only the periodic worker checks
+					// need to coordinate with other partitions.
+					long steps = ++instructions;
 					if( ( steps & 0x3f ) == 0 )
 					{
-						long now = System.Diagnostics.Stopwatch.GetTimestamp();
-						if( now > box.interpreterAccountingDropDead )
+						if( worker != null ) worker.Budget.Check();
+						else if( System.Diagnostics.Stopwatch.GetTimestamp() > box.interpreterAccountingDropDead )
 						{
-							box.interpreterAccountingCumulitiveTicks = now + box.timeoutLengthUs * box.interpreterTicksInUs - box.interpreterAccountingDropDead;
+							box.interpreterAccountingCumulitiveTicks = System.Diagnostics.Stopwatch.GetTimestamp() + box.timeoutLengthUs * box.interpreterTicksInUs - box.interpreterAccountingDropDead;
 							cont = false;
 							throw new CilboxInterpreterTimeoutException( "Script time resources overutilized (Timeout Us: " + box.interpreterAccountingCumulitiveTicks / box.interpreterTicksInUs + "/" + box.timeoutLengthUs + " )", parentClass.className, methodName, pc);
 						}
@@ -333,7 +366,7 @@ spiperf.Begin();
 						int currentInstruction = pc - 1;
 						uint bc = (b == 0x29) ? stackBuffer[sp--].u : BytecodeAsU32( ref pc );
 						object iko = null; // Returned value.
-						CilMetadataTokenInfo dt = box.metadatas[bc];
+						CilMetadataTokenInfo dt = metadata[bc];
 						bool isVoid = false;
 						MethodBase st;
 						bool isNewObj = b == 0x73;
@@ -368,8 +401,9 @@ spiperf.Begin();
 							{
 								// Sentinel.  interpretiveMethod will contain what method to interpret.
 								// interpretiveMethodClass
-								CilboxClass targetClass = box.classesList[dt.interpretiveMethodClass];
+								CilboxClass targetClass = classes[dt.interpretiveMethodClass];
 								CilboxMethod targetMethod = targetClass.methods[dt.interpretiveMethod];
+								if (worker != null) targetMethod = worker.Budget.Plan.Verified[targetMethod];
 								if( targetMethod == null )
 									throw new CilboxInterpreterRuntimeException($"Function {dt.Name} not found", parentClass.className, methodName, pc);
 
@@ -410,7 +444,7 @@ spiperf.Begin();
 									stackBuffer[nextParameterStart].LoadObject( newObj );
 									try
 									{
-										targetMethod.InterpretInner(stackBufferIn.Slice(nextStackHead), stackBufferIn.Slice(nextParameterStart, numParams + staticOffset));
+										targetMethod.InterpretInner(stackBufferIn.Slice(nextStackHead), stackBufferIn.Slice(nextParameterStart, numParams + staticOffset), worker);
 									}
 									catch (CilboxUnhandledInterpretedException e)
 									{
@@ -432,9 +466,9 @@ spiperf.Begin();
 										try
 										{
 											if (!isVoid && !ctorAsCall)
-												stackBuffer[++sp] = targetMethod.InterpretInner(stackBufferIn.Slice(nextStackHead), stackBufferIn.Slice(nextParameterStart, numParams + staticOffset));
+												stackBuffer[++sp] = targetMethod.InterpretInner(stackBufferIn.Slice(nextStackHead), stackBufferIn.Slice(nextParameterStart, numParams + staticOffset), worker);
 											else
-												targetMethod.InterpretInner(stackBufferIn.Slice(nextStackHead), stackBufferIn.Slice(nextParameterStart, numParams + staticOffset));
+												targetMethod.InterpretInner(stackBufferIn.Slice(nextStackHead), stackBufferIn.Slice(nextParameterStart, numParams + staticOffset), worker);
 										}
 										catch (CilboxUnhandledInterpretedException e)
 										{
@@ -484,7 +518,7 @@ spiperf.Begin();
 								// XXX TODO: Copy mechanism below from ResolveToStackElement and Coerce
 								else if( se.type < StackType.Object )
 								{
-									if( o != null && t.IsValueType && o.GetType() != t )
+									if( o != null && t.IsValueType && o.GetType() != t && Nullable.GetUnderlyingType(t) != o.GetType() )
 									{
 										//o = Convert.ChangeType( o, t );
 										o = se.CoerceToObject( t );
@@ -564,7 +598,7 @@ spiperf.Begin();
 									else
 										callthis = se.CoerceToObject( constrainedMeta.nativeType );
 								}
-								else if( t.IsValueType && se.type < StackType.Object )
+								else if( t.IsValueType && se.type < StackType.Object && (!t.IsGenericType || Nullable.GetUnderlyingType(t) == null) )
 								{
 									// Try to coerce types.
 									callthis = se.CoerceToObject( t );
@@ -575,6 +609,22 @@ spiperf.Begin();
 								}
 								constrainedMeta = null;
 
+								// Boxing a Nullable<T> yields T or null, never a Nullable<T> receiver.
+								if( t.IsGenericType && Nullable.GetUnderlyingType(t) is Type underlying &&
+									(mi.Name == "get_HasValue" || mi.Name == "get_Value" || mi.Name == "GetValueOrDefault") )
+								{
+									object value = seorig.AsObject(box);
+									if( mi.Name == "get_HasValue" ) iko = value != null;
+									else if( value != null ) iko = value;
+									else if( mi.Name == "get_Value" )
+									{
+										interpretedThrow(pc - 1, new InvalidOperationException("Nullable object must have a value."));
+										break;
+									}
+									else iko = callpar.Length == 1 ? callpar[0] : Array.CreateInstance(underlying, 1).GetValue(0);
+									stackBuffer[++sp].Load(iko);
+									break;
+								}
 								if (callthis == null)
 								{
 									interpretedThrow(pc - 1, new NullReferenceException());
@@ -1006,7 +1056,7 @@ spiperf.Begin();
 					case 0x72:
 					{
 						uint bc = BytecodeAsU32( ref pc );
-						stackBuffer[++sp].Load( box.metadatas[bc].Name );
+						stackBuffer[++sp].Load( metadata[bc].Name );
 						break; //ldstr
 					}
 					case 0x74: //castclass
@@ -1014,7 +1064,7 @@ spiperf.Begin();
 					{
 						uint bc = BytecodeAsU32( ref pc );
 						StackElement se = stackBuffer[sp--];
-						CilMetadataTokenInfo ti = box.metadatas[bc];
+						CilMetadataTokenInfo ti = metadata[bc];
 						object oRet = null;
 						if( ti.nativeTypeIsCilboxProxy )
 						{
@@ -1077,11 +1127,11 @@ spiperf.Begin();
 
 						if( TryGetInternalObjectData( opths, out _, out StackElement[] internalFields ) )
 						{
-							stackBuffer[++sp] = internalFields[box.metadatas[bc].fieldIndex];
+							stackBuffer[++sp] = internalFields[metadata[bc].fieldIndex];
 							break;
 						}
 
-						CilMetadataTokenInfo ldfldMeta = box.metadatas[bc];
+						CilMetadataTokenInfo ldfldMeta = metadata[bc];
 						if(!ldfldMeta.isFieldWhiteListed)
 						{
 							throw new CilboxInterpreterRuntimeException($"Can not access non-whitelisted field {ldfldMeta.Name} on type {ldfldMeta.nativeType.FullName}", parentClass.className, methodName, pc);
@@ -1114,7 +1164,7 @@ spiperf.Begin();
 
 						if( TryGetInternalObjectData( opths, out _, out StackElement[] internalFields ) )
 						{
-							stackBuffer[++sp] = StackElement.CreateAddressReference((Array)(internalFields), (uint)box.metadatas[bc].fieldIndex);
+							stackBuffer[++sp] = StackElement.CreateAddressReference((Array)(internalFields), (uint)metadata[bc].fieldIndex);
 							break;
 						}
 
@@ -1140,12 +1190,12 @@ spiperf.Begin();
 
 						if( TryGetInternalObjectData( opths, out _, out StackElement[] internalFields ) )
 						{
-							internalFields[box.metadatas[bc].fieldIndex] = se;
-							//Debug.Log( "Type: " + ((CilboxProxy)opths).fields[box.metadatas[bc].fieldIndex].type );
+							internalFields[metadata[bc].fieldIndex] = se;
+							//Debug.Log( "Type: " + ((CilboxProxy)opths).fields[metadata[bc].fieldIndex].type );
 							break;
 						}
 
-						CilMetadataTokenInfo ldfldMeta = box.metadatas[bc];
+						CilMetadataTokenInfo ldfldMeta = metadata[bc];
 
 						if (!ldfldMeta.isFieldWhiteListed)
 						{
@@ -1268,7 +1318,7 @@ spiperf.Begin();
 					case 0x7e: // ldsfld
 					{
 						uint bc = BytecodeAsU32( ref pc );
-						CilMetadataTokenInfo ldsm = box.metadatas[bc];
+						CilMetadataTokenInfo ldsm = metadata[bc];
 						if (!ldsm.fieldIsStatic)
 						{
 							throw new CilboxInterpreterRuntimeException($"Field {ldsm.Name} on type {ldsm?.nativeType?.FullName} is not static and can not be accessed with ldsfld", parentClass.className, methodName, pc);
@@ -1279,7 +1329,7 @@ spiperf.Begin();
 						}
 						else
 						{
-							CilboxClass declaringClass = ldsm.interpretiveFieldClass >= 0 ? box.classesList[ldsm.interpretiveFieldClass] : parentClass;
+							CilboxClass declaringClass = ldsm.interpretiveFieldClass >= 0 ? classes[ldsm.interpretiveFieldClass] : parentClass;
 							stackBuffer[++sp].Load( declaringClass.staticFields[ldsm.fieldIndex] );
 						}
 						break;
@@ -1287,7 +1337,7 @@ spiperf.Begin();
 					case 0x7f: // ldsflda
 					{
 						uint bc = BytecodeAsU32( ref pc );
-						CilMetadataTokenInfo ldsam = box.metadatas[bc];
+						CilMetadataTokenInfo ldsam = metadata[bc];
 						if (!ldsam.fieldIsStatic)
 						{
 							throw new CilboxInterpreterRuntimeException($"Field {ldsam.Name} on type {ldsam?.nativeType?.FullName} is not static and can not be accessed with ldsfld", parentClass.className, methodName, pc);
@@ -1298,7 +1348,7 @@ spiperf.Begin();
 						}
 						else
 						{
-							CilboxClass declaringClass = ldsam.interpretiveFieldClass >= 0 ? box.classesList[ldsam.interpretiveFieldClass] : parentClass;
+							CilboxClass declaringClass = ldsam.interpretiveFieldClass >= 0 ? classes[ldsam.interpretiveFieldClass] : parentClass;
 							stackBuffer[++sp] = StackElement.CreateAddressReference( (Array)(declaringClass.staticFields), (uint)ldsam.fieldIndex );
 						}
 						break;
@@ -1307,7 +1357,7 @@ spiperf.Begin();
 					{
 						uint bc = BytecodeAsU32( ref pc );
 						object obj = stackBuffer[sp--].AsObject();
-						CilMetadataTokenInfo stsm = box.metadatas[bc];
+						CilMetadataTokenInfo stsm = metadata[bc];
 						if (!stsm.fieldIsStatic)
 						{
 							throw new CilboxInterpreterRuntimeException($"Field {stsm.Name} on type {stsm?.nativeType?.FullName} is not static and can not be accessed with ldsfld", parentClass.className, methodName, pc);
@@ -1318,7 +1368,7 @@ spiperf.Begin();
 						}
 						else
 						{
-							CilboxClass declaringClass = stsm.interpretiveFieldClass >= 0 ? box.classesList[stsm.interpretiveFieldClass] : parentClass;
+							CilboxClass declaringClass = stsm.interpretiveFieldClass >= 0 ? classes[stsm.interpretiveFieldClass] : parentClass;
 							declaringClass.staticFields[stsm.fieldIndex] = obj;
 						}
 						break;
@@ -1326,7 +1376,7 @@ spiperf.Begin();
 					case 0x81: // stobj
 					{
 						uint typeToken = BytecodeAsU32( ref pc );
-						CilMetadataTokenInfo stobjMeta = box.metadatas[typeToken];
+						CilMetadataTokenInfo stobjMeta = metadata[typeToken];
 						StackElement value = stackBuffer[sp--];
 						StackElement addr = stackBuffer[sp--];
 						object obj = ( stobjMeta.nativeType != null && value.type < StackType.Object ) ?
@@ -1350,7 +1400,7 @@ spiperf.Begin();
 					case 0x8C: // box (This pulls off a type)
 					{
 						uint otyp = BytecodeAsU32( ref pc );
-						CilMetadataTokenInfo meta = box.metadatas[otyp];
+						CilMetadataTokenInfo meta = metadata[otyp];
 						if( meta.cilboxEnum != null )
 							stackBuffer[sp].LoadObject( meta.cilboxEnum.BoxValue( stackBuffer[sp].l ) );
 						else if( meta.nativeType != null && meta.nativeType.IsEnum )
@@ -1367,7 +1417,8 @@ spiperf.Begin();
 						if( stackBuffer[sp].type > StackType.Ulong )
 							throw new CilboxInterpreterRuntimeException("Invalid type, processing new array", parentClass.className, methodName, pc);
 						int size = stackBuffer[sp].i;
-						CilMetadataTokenInfo arrMeta = box.metadatas[otyp];
+						CilMetadataTokenInfo arrMeta = metadata[otyp];
+						if( worker != null ) worker.Budget.Allocate(64 + checked((long)size * JobData.Size(arrMeta.nativeType ?? typeof(object))));
 						if( arrMeta.nativeTypeIsCilboxProxy )
 							stackBuffer[sp].LoadObject( new object[size] );
 						else
@@ -1407,6 +1458,7 @@ spiperf.Begin();
 							break;
 						}
 						Array arr = (Array)stackBuffer[sp].o;
+						worker?.Access(arr, index, false);
 						if (index < 0 || index >= arr.Length)
 						{
 							interpretedThrow(pc - 1, new IndexOutOfRangeException());
@@ -1452,6 +1504,7 @@ spiperf.Begin();
 							break;
 						}
 						Array a = (Array)(arrSE.o);
+						worker?.Access(a, index, false);
 						if (index < 0 || index >= a.Length)
 						{
 							interpretedThrow(pc - 1, new IndexOutOfRangeException());
@@ -1472,13 +1525,14 @@ spiperf.Begin();
 							break;
 						}
 						Array array = (Array)arrSE.AsObject();
+						worker?.Access(array, index, b == 0xa4);
 						if (index < 0 || index >= array.Length)
 						{
 							interpretedThrow(pc - 1, new IndexOutOfRangeException());
 							break;
 						}
 
-						CilMetadataTokenInfo elemMeta = box.metadatas[otyp];
+						CilMetadataTokenInfo elemMeta = metadata[otyp];
 						var value = array.GetValue( index );
 						var targetElementType = elemMeta.nativeType;
 
@@ -1502,6 +1556,7 @@ spiperf.Begin();
 							break;
 						}
 						Array asArr = (Array)(arrSE.o);
+						worker?.Access(asArr, index, true);
 						if (index < 0 || index >= asArr.Length)
 						{
 							interpretedThrow(pc - 1, new IndexOutOfRangeException());
@@ -1550,12 +1605,13 @@ spiperf.Begin();
 							break;
 						}
 						Array array = (Array)arrSE.AsObject();
+						worker?.Access(array, index, b == 0xa4);
 						if (index < 0 || index >= array.Length)
 						{
 							interpretedThrow(pc - 1, new IndexOutOfRangeException());
 							break;
 						}
-						CilMetadataTokenInfo elemMeta = box.metadatas[otyp];
+						CilMetadataTokenInfo elemMeta = metadata[otyp];
 						object value;
 						if( elemMeta.nativeTypeIsCilboxProxy || elemMeta.nativeType == null )
 						{
@@ -1588,7 +1644,7 @@ spiperf.Begin();
 					case 0xA5: // unbox.any
 					{
 						uint otyp = BytecodeAsU32( ref pc ); // Let's hope that somehow this isn't needed?
-						CilMetadataTokenInfo metaType = box.metadatas[otyp];
+						CilMetadataTokenInfo metaType = metadata[otyp];
 						if( metaType.nativeTypeIsStackType )
 						{
 							stackBuffer[sp].Unbox( stackBuffer[sp].AsObject(), metaType.nativeTypeStackType );
@@ -1609,7 +1665,7 @@ spiperf.Begin();
 					case 0xD0: // ldtoken <token>
 					{
 						uint md = BytecodeAsU32( ref pc ); // Let's hope that somehow this isn't needed?
-						CilMetadataTokenInfo mi = box.metadatas[md];
+						CilMetadataTokenInfo mi = metadata[md];
 						object loadedObject = null;
 						switch( mi.type )
 						{
@@ -1718,23 +1774,23 @@ spiperf.Begin();
 						}
 						case 0x06: // ldftn <method>
 							uint bc = BytecodeAsU32( ref pc );
-							CilMetadataTokenInfo dt = box.metadatas[bc];
+							CilMetadataTokenInfo dt = metadata[bc];
 							// Right now, we don't have any way of generating references to functions outside this cilbox.
 							if( dt.isNative )
 								throw new CilboxInterpreterRuntimeException($"Cannot create references to functions outside this cilbox ({dt.Name})", parentClass.className, methodName, pc);
-							stackBuffer[++sp].LoadObject( box.classesList[dt.interpretiveMethodClass].methods[dt.interpretiveMethod] );
+							stackBuffer[++sp].LoadObject( classes[dt.interpretiveMethodClass].methods[dt.interpretiveMethod] );
 							break;
 						case 0x07: // ldvirtftn: function pointer to the receiver's runtime-class override (for a delegate over a virtual method)
 						{
 							// ldvirtftn is like ldftn (0x06) but resolves the target by the receiver's runtime type: it pushes a
 							// pointer to the virtual override of <method> for the object on top of the stack (used to build a delegate).
 							uint bcv = BytecodeAsU32( ref pc );
-							CilMetadataTokenInfo dtv = box.metadatas[bcv];
+							CilMetadataTokenInfo dtv = metadata[bcv];
 							// We can only make pointers to methods that live inside this cilbox.
 							if( dtv.isNative )
 								throw new CilboxInterpreterRuntimeException($"Cannot create references to functions outside this cilbox ({dtv.Name})", parentClass.className, methodName, pc);
 							// Start from the token's method (the base declaration) -- the fallback if the receiver doesn't override it.
-							CilboxClass vClass = box.classesList[dtv.interpretiveMethodClass];
+							CilboxClass vClass = classes[dtv.interpretiveMethodClass];
 							CilboxMethod vMethod = vClass.methods[dtv.interpretiveMethod];
 							// Pop the receiver and find its runtime class.
 							object vThis = stackBuffer[sp--].AsObject( box );
@@ -1753,7 +1809,7 @@ spiperf.Begin();
 						case 0x15: // initobj <typeTok>
 						{
 							uint typeToken = BytecodeAsU32( ref pc );
-							CilMetadataTokenInfo initMeta = box.metadatas[typeToken];
+							CilMetadataTokenInfo initMeta = metadata[typeToken];
 							StackElement addr = stackBuffer[sp--];
 							object defaultValue = CreateDefaultValueForType( initMeta );
 
@@ -1772,7 +1828,7 @@ spiperf.Begin();
 							break;
 						}
 						case 0x16: // constrained.
-							constrainedMeta = box.metadatas[BytecodeAsU32( ref pc )];
+							constrainedMeta = metadata[BytecodeAsU32( ref pc )];
 							break;
 						default:
 							throw new CilboxInterpreterRuntimeException($"Opcode 0xfe 0x{b.ToString("X2")} unimplemented", parentClass.className, methodName, pc);
@@ -1788,7 +1844,7 @@ spiperf.End();
 				while( cont );
 			}
 #if UNITY_EDITOR
-			perfMarkerInterpret.End();
+			if( worker == null ) perfMarkerInterpret.End();
 #endif
 
 			//box.InterpreterExit();
@@ -1799,9 +1855,9 @@ spiperf.End();
 			{
 				if( typeMeta.nativeTypeIsCilboxProxy )
 				{
-					if( !box.classes.TryGetValue( typeMeta.Name, out int classId ) )
+					if( !(worker == null ? box.classes : worker.Budget.Plan.ClassIds).TryGetValue( typeMeta.Name, out int classId ) )
 						throw new CilboxInterpreterRuntimeException($"Could not find internal type for initobj: {typeMeta.Name}", parentClass.className, methodName, pc);
-					return CreateDefaultInternalObject( box.classesList[classId] );
+					return CreateDefaultInternalObject( classes[classId] );
 				}
 
 				if( typeMeta.nativeType != null )
@@ -1810,7 +1866,7 @@ spiperf.End();
 						return null;
 					try
 					{
-						return Activator.CreateInstance( typeMeta.nativeType );
+						return worker == null ? Activator.CreateInstance( typeMeta.nativeType ) : Array.CreateInstance(typeMeta.nativeType, 1).GetValue(0);
 					}
 					catch
 					{
@@ -1823,6 +1879,7 @@ spiperf.End();
 
 			CilboxHeapInstance CreateDefaultInternalObject( CilboxClass cls )
 			{
+				worker?.Budget.Allocate(64L + 24L * cls.instanceFieldNames.Length);
 				CilboxHeapInstance newObj = new CilboxHeapInstance();
 				newObj.className = cls.className;
 				newObj.cls = cls;
@@ -1846,7 +1903,7 @@ spiperf.End();
 					{
 						try
 						{
-							newObj.fields[i].LoadObject( Activator.CreateInstance( fieldType ) );
+							newObj.fields[i].LoadObject( worker == null ? Activator.CreateInstance( fieldType ) : Array.CreateInstance(fieldType, 1).GetValue(0) );
 						}
 						catch
 						{
@@ -1864,6 +1921,9 @@ spiperf.End();
 
 			void interpretedThrow(int currentInstruction, object thrownObj)
 			{
+				// No exception handlers are admitted on a worker. Preserve the cause
+				// for the scheduler without invoking script-provided ToString methods.
+				if (worker != null) throw thrownObj as Exception ?? new JobRejected();
 				sp = -1;
 				exceptionRegister = new StackElement() { type = StackType.Object, o = thrownObj };
 				if (!hasExceptionClauses)
@@ -2048,6 +2108,7 @@ spiperf.End();
 		public String[] staticFieldNames;
 		public Type[] staticFieldTypes;
 
+		internal SerializedClass definition;
 		public String[] instanceFieldNames;
 		public Type[] instanceFieldTypes;
 
@@ -2073,6 +2134,7 @@ spiperf.End();
 		public bool LoadCilboxClass( Cilbox box, SerializedClass sc )
 		{
 			this.box = box;
+			definition = sc;
 			this.className = sc.className;
 			this.baseClassNames = sc.baseClassNames;
 
@@ -2084,7 +2146,7 @@ spiperf.End();
 			{
 				staticFieldNames[k] = sc.staticFields[k].name;
 				Type t = staticFieldTypes[k] = box.usage.GetNativeTypeFromDescriptor( sc.staticFields[k].type );
-				this.staticFields[k] = CilboxUtil.DeserializeDataForProxyField( t, "" );
+				this.staticFields[k] = t == null ? null : CilboxUtil.DeserializeDataForProxyField( t, "" );
 			}
 
 			int ifnum = sc.instanceFields.Length;
@@ -2240,7 +2302,7 @@ spiperf.End();
 		mtArrayInitializer = 13, // Made-up type. 13 is unused in HandleKind.
 	}
 
-	abstract public class Cilbox : MonoBehaviour
+	abstract public partial class Cilbox : MonoBehaviour
 	{
 		public Dictionary< String, int > classes;
 		public CilboxClass [] classesList;
@@ -2293,6 +2355,7 @@ spiperf.End();
 
 		public void ForceReinit()
 		{
+			StopJobs();
 			initialized = false;
 		}
 
@@ -2305,6 +2368,7 @@ spiperf.End();
 
 			if( initialized ) return;
 			initialized = true;
+			jobThread = Thread.CurrentThread.ManagedThreadId;
 			//Debug.Log( "Cilbox Initialize Metadata:" + assemblyData.Length );
 			timeoutLengthUs = desiredTimeoutLengthUs; // make sure min is applied once.
 
@@ -2637,6 +2701,8 @@ spiperf.End();
 		void Update()
 		{
 			usSpentLastFrame = Interlocked.Exchange( ref interpreterAccountingCumulitiveTicks, 0 ) / interpreterTicksInUs;
+			if (disabled) StopJobs();
+			else jobs?.Dispatch();
 		}
 
 		internal void DisableWithReason(string reason)
@@ -2644,6 +2710,7 @@ spiperf.End();
 			Debug.LogError( reason );
 			this.disabledReason = reason;
 			this.disabled = true;
+			StopJobs();
 			//this.InterpreterExit();
 			OnCilboxDisabled?.Invoke(this, reason);
 		}
@@ -2762,20 +2829,11 @@ spiperf.End();
 		}
 	}
 	public class CilboxScenePostprocessor {
-		//[PostProcessSceneAttribute (2)] This is actually called by IProcessSceneWithReport
-		public static void OnPostprocessScene(UnityEngine.SceneManagement.Scene? scene) {
-
-			ProfilerMarker perf = new ProfilerMarker("Initial Setup"); perf.Begin();
-
-			MonoBehaviour [] allBehavioursThatNeedCilboxing = CilboxUtil.GetAllBehavioursThatNeedCilboxing(scene);
-			Debug.Log( $"Postprocessing scene. Cilbox scripts to do: {allBehavioursThatNeedCilboxing.Length}" );
-			if( allBehavioursThatNeedCilboxing.Length == 0 )
-			{
-				perf.End();
-				return;
-			}
-
-
+		// Compile without touching the scene, so sandbox checks can also run on
+		// the exact metadata and bytecode that would be exported.
+		public static SerializedAssembly CompileScripts(IEnumerable<Type> roots, out int bytecodeLength)
+		{
+			ProfilerMarker perf = new ProfilerMarker("Main Getting Types"); perf.Begin();
 			Dictionary< uint, SerializedMetadataToken > assemblyMetadata = new Dictionary< uint, SerializedMetadataToken >();
 			Dictionary< uint, String > originalMetaToFriendlyName = new Dictionary< uint, String >();
 			// This is used for remapping tokens in the bytecode to point to our own metadata.
@@ -2783,39 +2841,18 @@ spiperf.End();
 			Dictionary< (System.Reflection.Assembly, int), uint> assemblyMetadataReverseOriginal = new Dictionary< (System.Reflection.Assembly, int), uint >();
 
 			uint mdcount = 1; // token 0 is invalid.
-			int bytecodeLength = 0;
+			bytecodeLength = 0;
 			List<SerializedClass> classes = new List<SerializedClass>();
 			Dictionary< String, SerializedMethod[] > allClassMethods = new Dictionary< String, SerializedMethod[] >();
 
-			perf.End(); perf = new ProfilerMarker( "Main Getting Types" ); perf.Begin();
+			List<Type> TypesInUseInSceneList = new List<Type>();
+			HashSet<Type> TypesInUseInScene = new HashSet<Type>();
+			var assys = AppDomain.CurrentDomain.GetAssemblies();
 
-			// Make sure the cilbox script is in use in the scene or we have no scene loaded.
-			List<System.Type> TypesInUseInSceneList = new List<System.Type>();
-			HashSet<System.Type> TypesInUseInScene = new HashSet<System.Type>();;
-
-
-			System.Reflection.Assembly [] assys = AppDomain.CurrentDomain.GetAssemblies();
-
-			if( scene != null )
+			if( roots != null )
 			{
-				GameObject[] rootObjects =((UnityEngine.SceneManagement.Scene) scene).GetRootGameObjects();
-				foreach (GameObject root in rootObjects)
-				{
-					MonoBehaviour[] components = root.GetComponentsInChildren<MonoBehaviour>(true);
-
-					foreach (MonoBehaviour component in components)
-					{
-						if( component != null )
-						{
-							Type t = component.GetType();
-							if( !TypesInUseInScene.Contains( t ) )
-							{
-								TypesInUseInScene.Add( t );
-								TypesInUseInSceneList.Add( t );
-							}
-						}
-					}
-				}
+				foreach( Type type in roots )
+					if( TypesInUseInScene.Add(type) ) TypesInUseInSceneList.Add(type);
 			}
 			else
 			{
@@ -3152,6 +3189,8 @@ spiperf.End();
 							bool isCtor = m.IsConstructor;
 							serializedMethod.isVoid = m is MethodInfo ? ((MethodInfo)m).ReturnType == typeof(void) : isCtor;
 							serializedMethod.isCtor = isCtor;
+							if( m is MethodInfo info && !serializedMethod.isVoid && !info.ReturnType.ContainsGenericParameters )
+								serializedMethod.returnType = SerializedTypeDescriptorBuilder.FromNativeType( info.ReturnType );
 							serializedMethod.isStatic = m.IsStatic;
 							serializedMethod.fullSignature = m.ToString();
 
@@ -3185,6 +3224,7 @@ spiperf.End();
 
 					SerializedClass serializedClass  = new SerializedClass();
 					serializedClass.className = type.FullName;
+					serializedClass.isValueType = type.IsValueType;
 
 					// This portion extracts the index information from the current type, and
 					// Writes it back in where it was needed above in the Method call.
@@ -3267,6 +3307,24 @@ spiperf.End();
 				enums = enums.ToArray(),
 			};
 
+			perf.End();
+			return assembly;
+		}
+
+		//[PostProcessSceneAttribute (2)] This is actually called by IProcessSceneWithReport
+		public static void OnPostprocessScene(UnityEngine.SceneManagement.Scene? scene) {
+
+			ProfilerMarker perf = new ProfilerMarker("Initial Setup"); perf.Begin();
+
+			MonoBehaviour [] allBehavioursThatNeedCilboxing = CilboxUtil.GetAllBehavioursThatNeedCilboxing(scene);
+			Debug.Log( $"Postprocessing scene. Cilbox scripts to do: {allBehavioursThatNeedCilboxing.Length}" );
+			if( allBehavioursThatNeedCilboxing.Length == 0 )
+			{
+				perf.End();
+				return;
+			}
+
+			SerializedAssembly assembly = CompileScripts(scene.HasValue ? allBehavioursThatNeedCilboxing.Select(script => script.GetType()) : null, out int bytecodeLength);
 			perf.End(); perf = new ProfilerMarker( "Serializing" ); perf.Begin();
 
 			String sAllAssemblyData = assembly.SerializeString();

@@ -1,6 +1,10 @@
 <linker>
 	<assembly fullname="Cilbox">
 		<type fullname="Cilbox.CilboxPublicUtils" preserve="all"/>
+		<type fullname="Cilbox.CilboxJobs" preserve="all"/>
+		<type fullname="Cilbox.CilboxJob`1" preserve="all"/>
+		<type fullname="Cilbox.CilboxPlatform" preserve="all"/>
+		<type fullname="Cilbox.CilboxPlatform/DelegateRepackage" preserve="all"/>
 	</assembly>
 	<assembly fullname="mscorlib">
 		<type fullname="System.Array" preserve="all"/>

@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System;
 using System.Reflection;
 using System.Threading;
+using System.Threading.Tasks;
 using Basis.Scripts.BasisSdk.Constraints;
 using Basis.Scripts.Drivers;
 using CilboxItems = Basis.BasisUI.BasisCilboxPermissionText;
@@ -89,6 +90,13 @@ namespace Cilbox
 
 			// Cilbox types
 			"Cilbox.CilboxPublicUtils",
+			"Cilbox.CilboxJobs",
+			"Cilbox.CilboxJob",
+			"Cilbox.JobStatus",
+			"Cilbox.JobFailure",
+			"Cilbox.LimitScope",
+			"System.Threading.Tasks.Parallel",
+			"System.Threading.Tasks.ParallelLoopResult",
 
 			// TMPro types
 			"TMPro.TextMeshPro",
@@ -960,6 +968,8 @@ namespace Cilbox
 		// the OS, code loading and reflection.
 		private static readonly string[] floorNamespaces =
 		{
+			"System.Threading.Tasks.",
+			"System.Threading.Thread",
 			"System.IO.",
 			"System.Reflection.",
 			"System.Runtime.InteropServices.",
@@ -1003,6 +1013,8 @@ namespace Cilbox
 		// In-memory streams and text helpers that open no file.
 		private static readonly HashSet<string> floorExempt = new HashSet<string>(StringComparer.Ordinal)
 		{
+			"System.Threading.Tasks.Parallel",
+			"System.Threading.Tasks.ParallelLoopResult",
 			"System.IO.Stream",
 			"System.IO.MemoryStream",
 			"System.IO.BinaryReader",
@@ -1324,6 +1336,21 @@ namespace Cilbox
 				if (parametersIn == null) return true;
 				mi = CilboxCameras.Resolve(this, name, parametersIn);
 				return mi != null || Beyond(MethodItem(declaringType, name), true);
+			}
+
+			// Only the integer, index-only overload. Never resolve to the CLR scheduler,
+			// including during a consent scan or when untrusted permissions are on.
+			if (declaringType == typeof(Parallel))
+			{
+				if (name != nameof(Parallel.For)) return Beyond(MethodItem(declaringType, name), true);
+				if (parametersIn == null) return fullSignature == null || fullSignature == CilboxUsage.ParallelForMethod.ToString();
+				if (parametersIn.Length != 3 || genericArgumentsIn?.Length > 0 ||
+					usage.GetNativeTypeFromDescriptor(parametersIn[0]) != typeof(int) ||
+					usage.GetNativeTypeFromDescriptor(parametersIn[1]) != typeof(int) ||
+					usage.GetNativeTypeFromDescriptor(parametersIn[2]) != typeof(Action<int>))
+					return Beyond(MethodItem(declaringType, name), true);
+				mi = CilboxUsage.ParallelForMethod;
+				return true;
 			}
 
 			if (CilboxCompute.IsRedirect(declaringType, name))

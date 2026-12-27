@@ -154,6 +154,7 @@ namespace Cilbox
 		public bool isVoid;
 		public bool isStatic;
 		public bool isCtor;
+		public SerializedTypeDescriptor returnType;
 		public string fullSignature;
 		public byte[] body;
 		public SerializedField[] locals;
@@ -187,6 +188,7 @@ namespace Cilbox
 			ret["parameters"] = new Serializee( par );
 
 			ret["maxStack"] = new Serializee( maxStack.ToString() );
+			if( returnType != null ) ret["returnType"] = returnType.ToSerializee();
 			ret["isVoid"] = new Serializee( isVoid ? "1" : "0" );
 			ret["isCtor"] = new Serializee( isCtor ? "1" : "0" );
 			ret["isStatic"] = new Serializee( isStatic ? "1" : "0" );
@@ -235,6 +237,7 @@ namespace Cilbox
 			}
 
 			sm.maxStack = Int32.Parse( m["maxStack"].AsString() );
+			if( m.TryGetValue("returnType", out Serializee result) ) sm.returnType = SerializedTypeDescriptor.FromSerializee(result);
 			sm.isVoid = Int32.Parse( m["isVoid"].AsString() ) != 0;
 			sm.isStatic = Int32.Parse( m["isStatic"].AsString() ) != 0;
 			sm.fullSignature = m["fullSignature"].AsString();
@@ -252,6 +255,7 @@ namespace Cilbox
 		public SerializedField[] staticFields;
 		public SerializedField[] instanceFields;
 		public SerializedMethod[] methods;
+		public bool isValueType;
 		public string[] baseClassNames;
 
 		// className is the enclosing Map key. Master classProps order:
@@ -275,6 +279,7 @@ namespace Cilbox
 			for( int i = 0; i < methods.Length; i++ )
 				mm[methods[i].fullSignature] = methods[i].ToSerializee();
 			ret["methods"] = new Serializee( mm );
+			if( isValueType ) ret["valueType"] = new Serializee( "1" );
 
 			List<Serializee> bcn = new List<Serializee>();
 			foreach (string bc in baseClassNames)
@@ -291,6 +296,7 @@ namespace Cilbox
 			Dictionary<String, Serializee> m = s.AsMap();
 			SerializedClass sc = new SerializedClass();
 			sc.className = className;
+			sc.isValueType = m.ContainsKey("valueType");
 
 			Serializee[] sf = m["staticFields"].AsArray();
 			sc.staticFields = new SerializedField[sf.Length];
@@ -607,6 +613,15 @@ namespace Cilbox
 		{
 			var td = new SerializedTypeDescriptor();
 			td.assemblyName = t.Assembly.GetName().Name;
+
+			// A closed generic out parameter cannot be resolved by its assembly-qualified
+			// display name on a player (the script assembly may not even exist there).
+			if (t.IsByRef && t.GetElementType().IsGenericType)
+			{
+				td = FromNativeType(t.GetElementType());
+				td.typeName += "&";
+				return td;
+			}
 
 			if (t.IsGenericType)
 			{
