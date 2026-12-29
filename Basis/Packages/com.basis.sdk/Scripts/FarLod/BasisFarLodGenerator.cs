@@ -296,32 +296,20 @@ public static class BasisFarLodGenerator
             // unchanged — the mask pass just renders cheaper.
             BasisFarLodAtlasBaker.BakeMask bakeMask = BuildBakeMask(skeleton, soup);
 
-            Stage(Text("sdk.farLod.stage.simplify"), 0.3f);
-            int soupTriangles = soup.Indices.Count / 3;
-            BasisFarLodMeshSimplifier.Simplify(soup.Positions, soup.BoneA, soup.BoneB, soup.WeightA, hiddenFlags, soup.Indices, TargetTriangleCount);
-            StageDetail(Text("sdk.farLod.stage.simplify.detail", soupTriangles, soup.Indices.Count / 3, soup.Positions.Count));
-            if (soup.Positions.Count == 0 || soup.Indices.Count < 3)
-            {
-                LastFailureReason = $"simplification left no geometry ({soup.Positions.Count} verts, {soup.Indices.Count / 3} tris)";
-                Debug.LogWarning($"Far avatar generation skipped: {LastFailureReason}.");
-                return null;
-            }
-
-            Stage(Text("sdk.farLod.stage.unwrap"), 0.5f);
-            Mesh unwrapped = BuildUnwrappedMesh(soup, hiddenFlags, out byte[] boneA, out byte[] boneB, out byte[] weightA, out byte[] texelHidden);
-            RepackChartsByImportance(unwrapped, boneA, texelHidden, skeleton);
+            Mesh unwrapped = new Mesh { hideFlags = HideFlags.HideAndDontSave };
             try
             {
+                if (!TryBuildFittingMesh(unwrapped, soup, hiddenFlags, TargetTriangleCount))
+                {
+                    BasisDebug.LogWarning($"Far avatar generation skipped: {LastFailureReason}.", BasisDebug.LogTag.Avatar);
+                    return null;
+                }
+                RestoreVertexAttributes(unwrapped, soup, hiddenFlags, out byte[] boneA, out byte[] boneB, out byte[] weightA, out byte[] texelHidden);
+                RepackChartsByImportance(unwrapped, boneA, texelHidden, skeleton);
                 Vector3[] positions = unwrapped.vertices;
                 Vector3[] normals = unwrapped.normals;
                 Vector2[] uv = unwrapped.uv;
                 int[] indices = unwrapped.triangles;
-                if (positions.Length == 0 || positions.Length > BasisFarLodPayload.MaxVertices || indices.Length == 0)
-                {
-                    LastFailureReason = $"decimated mesh out of range ({positions.Length} verts)";
-                    Debug.LogWarning($"Far avatar generation skipped: decimated mesh out of range ({positions.Length} verts).");
-                    return null;
-                }
 
                 Stage(Text("sdk.farLod.stage.bakeAtlas"), 0.65f);
                 BasisFarLodAtlasBaker.RegionOfInterest[] regions = BuildCaptureRegions(skeleton, positions, boneA, boneB, weightA);
@@ -854,26 +842,69 @@ public static class BasisFarLodGenerator
         return regions.ToArray();
     }
 
-    private static Mesh BuildUnwrappedMesh(SnapshotSoup soup, List<byte> hiddenFlags, out byte[] boneA, out byte[] boneB, out byte[] weightA, out byte[] hidden)
+    private const int RetryTriangleStep = 200;
+    private const int MinimumTriangleBudget = 500; // Far Avatar Tester slider minimum
+
+    // UV seams can split vertices. Check each actual unwrap before spending time on the atlas.
+    private static bool TryBuildFittingMesh(Mesh mesh, SnapshotSoup soup, List<byte> hiddenFlags, int target)
     {
-        Mesh mesh = new Mesh
+        int originalTriangles = soup.Indices.Count / 3;
+        Action<int> simplify = null;
+        int budget = target;
+        while (true)
         {
-            hideFlags = HideFlags.HideAndDontSave,
-            indexFormat = soup.Positions.Count > 65534 ? UnityEngine.Rendering.IndexFormat.UInt32 : UnityEngine.Rendering.IndexFormat.UInt16,
-        };
+            Stage(Text("sdk.farLod.stage.simplify") + $" ({budget} tris)", 0.3f);
+            simplify ??= BasisFarLodMeshSimplifier.BeginSimplification(soup.Positions, soup.BoneA,
+                soup.BoneB, soup.WeightA, hiddenFlags, soup.Indices);
+            simplify(budget);
+            StageDetail(Text("sdk.farLod.stage.simplify.detail", originalTriangles, soup.Indices.Count / 3, soup.Positions.Count));
+            if (soup.Positions.Count == 0 || soup.Indices.Count < 3)
+            {
+                LastFailureReason = $"simplification left no geometry at {budget} triangles";
+                return false;
+            }
+
+            Stage(Text("sdk.farLod.stage.unwrap") + $" ({budget} tris)", 0.5f);
+            BuildUnwrappedMesh(mesh, soup);
+            int vertices = mesh.vertexCount;
+            if (vertices == 0 || mesh.subMeshCount == 0 || mesh.GetIndexCount(0) == 0)
+            {
+                LastFailureReason = $"empty mesh after unwrap at {budget} triangles";
+                return false;
+            }
+            if (vertices <= BasisFarLodPayload.MaxVertices)
+            {
+                if (budget != target)
+                {
+                    BasisDebug.Log($"[FarAvatar] Reduced triangle target from {target} to {budget} ({vertices} vertices after unwrap).", BasisDebug.LogTag.Avatar);
+                }
+                return true;
+            }
+
+            string detail = $"{vertices} vertices after unwrap exceed {BasisFarLodPayload.MaxVertices} at {budget} triangles";
+            StageDetail(detail);
+            // Skip budgets that would unwrap the same geometry again.
+            do
+            {
+                budget -= RetryTriangleStep;
+            }
+            while (budget >= soup.Indices.Count / 3);
+            if (budget < MinimumTriangleBudget)
+            {
+                LastFailureReason = detail;
+                return false;
+            }
+        }
+    }
+
+    private static void BuildUnwrappedMesh(Mesh mesh, SnapshotSoup soup)
+    {
+        mesh.Clear(false);
+        mesh.indexFormat = soup.Positions.Count > 65534 ? UnityEngine.Rendering.IndexFormat.UInt32 : UnityEngine.Rendering.IndexFormat.UInt16;
         mesh.SetVertices(soup.Positions);
         mesh.SetTriangles(soup.Indices, 0);
         mesh.RecalculateNormals();
         mesh.RecalculateBounds();
-
-        // The unwrap can split vertices along UV seams. Positions were welded during
-        // simplification, so an exact-position lookup maps every split copy back to its
-        // source vertex for the bone attributes.
-        Dictionary<Vector3, int> positionToSource = new Dictionary<Vector3, int>(soup.Positions.Count);
-        for (int i = 0; i < soup.Positions.Count; i++)
-        {
-            positionToSource[soup.Positions[i]] = i;
-        }
 
         if (currentContext != null && currentContext.Unwrap != null)
         {
@@ -882,6 +913,19 @@ public static class BasisFarLodGenerator
         else
         {
             BasisFarLodChartUnwrapper.Unwrap(mesh, 4f / AtlasSize);
+        }
+    }
+
+    private static void RestoreVertexAttributes(Mesh mesh, SnapshotSoup soup, List<byte> hiddenFlags,
+        out byte[] boneA, out byte[] boneB, out byte[] weightA, out byte[] hidden)
+    {
+        // The unwrap can split vertices along UV seams. Positions were welded during
+        // simplification, so an exact-position lookup maps every split copy back to its
+        // source vertex for the bone attributes.
+        Dictionary<Vector3, int> positionToSource = new Dictionary<Vector3, int>(soup.Positions.Count);
+        for (int i = 0; i < soup.Positions.Count; i++)
+        {
+            positionToSource[soup.Positions[i]] = i;
         }
 
         Vector3[] vertices = mesh.vertices;
@@ -902,7 +946,6 @@ public static class BasisFarLodGenerator
         mesh.uv = uv2;
         mesh.RecalculateNormals();
         SmoothNormalsAcrossSeams(mesh);
-        return mesh;
     }
 
     private static float ImportanceOfBone(HumanBodyBones bone)

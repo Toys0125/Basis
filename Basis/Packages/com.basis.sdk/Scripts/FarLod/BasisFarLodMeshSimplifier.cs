@@ -17,16 +17,30 @@ public static class BasisFarLodMeshSimplifier
 
     public static void Simplify(List<Vector3> positions, List<byte> boneA, List<byte> boneB, List<byte> weightA, List<byte> hiddenFlag, List<int> indices, int targetTriangles)
     {
+        var simplify = BeginSimplification(positions, boneA, boneB, weightA, hiddenFlag, indices);
+        simplify(targetTriangles);
+    }
+
+    // Call with decreasing budgets. Only the compact output is rebuilt between attempts.
+    internal static System.Action<int> BeginSimplification(List<Vector3> positions, List<byte> boneA,
+        List<byte> boneB, List<byte> weightA, List<byte> hiddenFlag, List<int> indices)
+    {
         Weld(positions, boneA, boneB, weightA, indices);
-        if (indices.Count / 3 > targetTriangles)
+        System.Action<int> collapse = null;
+        return budget =>
         {
-            Collapse(positions, boneA, boneB, weightA, hiddenFlag, indices, targetTriangles);
-        }
-        if (indices.Count / 3 > targetTriangles)
-        {
-            ClusterFallback(positions, boneA, boneB, weightA, indices, targetTriangles);
-        }
-        Compact(positions, boneA, boneB, weightA, hiddenFlag, indices);
+            // A mesh that initially fits can still need simplification after UV splitting.
+            if (collapse == null && indices.Count / 3 > budget)
+            {
+                collapse = BeginCollapse(positions, boneA, boneB, weightA, hiddenFlag, indices);
+            }
+            collapse?.Invoke(budget);
+            if (indices.Count / 3 > budget)
+            {
+                ClusterFallback(positions, boneA, boneB, weightA, indices, budget);
+            }
+            Compact(positions, boneA, boneB, weightA, hiddenFlag, indices);
+        };
     }
 
     private static void Weld(List<Vector3> positions, List<byte> boneA, List<byte> boneB, List<byte> weightA, List<int> indices)
@@ -149,7 +163,8 @@ public static class BasisFarLodMeshSimplifier
         public Vector3 Target;
     }
 
-    private static void Collapse(List<Vector3> positions, List<byte> boneA, List<byte> boneB, List<byte> weightA, List<byte> hiddenFlag, List<int> indices, int targetTriangles)
+    private static System.Action<int> BeginCollapse(List<Vector3> positions, List<byte> boneA,
+        List<byte> boneB, List<byte> weightA, List<byte> hiddenFlag, List<int> indices)
     {
         int vertexCount = positions.Count;
         int triangleCount = indices.Count / 3;
@@ -226,7 +241,44 @@ public static class BasisFarLodMeshSimplifier
         }
         edgeUse = null;
 
-        int aliveTriangles = triangleCount;
+        // Compact renumbers the output vertices. Keep the live attributes in the same
+        // index space as the heap, topology and accumulated quadrics across retries.
+        byte[] liveA = boneA.ToArray();
+        byte[] liveB = boneB.ToArray();
+        byte[] liveWeight = weightA.ToArray();
+        byte[] liveHidden = hiddenFlag.ToArray();
+        int remaining = triangleCount;
+        return budget =>
+        {
+            remaining = CollapseTo(pos, tris, triAlive, quadrics, versions, vertexTris, heap,
+                liveA, liveB, liveWeight, liveHidden, remaining, budget);
+            positions.Clear();
+            positions.AddRange(pos);
+            boneA.Clear();
+            boneA.AddRange(liveA);
+            boneB.Clear();
+            boneB.AddRange(liveB);
+            weightA.Clear();
+            weightA.AddRange(liveWeight);
+            hiddenFlag.Clear();
+            hiddenFlag.AddRange(liveHidden);
+            indices.Clear();
+            for (int t = 0; t < triangleCount; t++)
+            {
+                if (triAlive[t])
+                {
+                    indices.Add(tris[t * 3]);
+                    indices.Add(tris[t * 3 + 1]);
+                    indices.Add(tris[t * 3 + 2]);
+                }
+            }
+        };
+    }
+
+    private static int CollapseTo(Vector3[] pos, int[] tris, bool[] triAlive, Quadric[] quadrics,
+        int[] versions, List<int>[] vertexTris, List<HeapEntry> heap, byte[] boneA, byte[] boneB,
+        byte[] weightA, byte[] hiddenFlag, int aliveTriangles, int targetTriangles)
+    {
         HashSet<int> neighborScratch = new HashSet<int>();
         List<int> mergedTris = new List<int>(16);
 
@@ -345,22 +397,7 @@ public static class BasisFarLodMeshSimplifier
             }
         }
 
-        // Write the surviving topology back into the shared lists.
-        for (int i = 0; i < vertexCount; i++)
-        {
-            positions[i] = pos[i];
-        }
-        indices.Clear();
-        for (int t = 0; t < triangleCount; t++)
-        {
-            if (!triAlive[t])
-            {
-                continue;
-            }
-            indices.Add(tris[t * 3]);
-            indices.Add(tris[t * 3 + 1]);
-            indices.Add(tris[t * 3 + 2]);
-        }
+        return aliveTriangles;
     }
 
     private static bool WouldFlip(List<int> vertexTriangles, int[] tris, bool[] triAlive, Vector3[] pos, int movingVertex, int otherVertex, Vector3 target)
